@@ -212,8 +212,10 @@ gereken **tek bir port** vardır (varsayılan 1701).
   ondan türetilen bir kaynak) ve paylaşım sürdükçe onu varsayılan giriş
   yapar; görüşmeler ve kayıtlar tableti duyar. Tarayıcı mikrofon iznini bir
   kez sorar ve sesi önce temizler: yankı engelleme, tabletten çalan
-  bilgisayar sesini mikrofondan uzak tutar. Paylaşım durunca önceki giriş
-  geri gelir.
+  bilgisayar sesini mikrofondan uzak tutar. Tablet yalnız buradaki bir
+  program bu girişten kayıt yaparken kayda geçer (bir programın yeniden
+  açması aç-kapa yapmasın diye birkaç saniye fazladan), böylece pili
+  korunur. Paylaşım durunca önceki giriş geri gelir.
 - **Kamera.** **Kamera: Tabletin ön/arka kamerası** seçiliyken sayfa o
   kameranın gördüğünü JPEG olarak gönderir (saniyede 30'a kadar), GStreamer
   da paylaşım sürdükçe bunu bu bilgisayarda 1280 × 720 bir kamera yapar:
@@ -222,8 +224,11 @@ gereken **tek bir port** vardır (varsayılan 1701).
   varsa URDP onu kullanır (başka bir programın sanal kamerasını değil) ve
   kamerayı her program görür. Yoksa URDP bir PipeWire kamerası yapar; onu
   PipeWire kullanan programlar görür (OBS, Firefox, KDE'nin kendi
-  programları), diğerleri görmez. Modülü yüklemek için (root olarak; ikinci
-  satır yeniden başlatmadan sonra da yüklenmesini sağlar):
+  programları), diğerleri görmez. `v4l2loopback` kamerasında tabletin
+  kamerası yalnız buradaki bir program onu açıkken çalışır; PipeWire kamerası
+  bunu bilemez, o yüzden tabletin kamerası paylaşım boyunca çalışır. Modülü
+  yüklemek için (root olarak; ikinci satır yeniden başlatmadan sonra da
+  yüklenmesini sağlar):
 
   ```bash
   sudo modprobe v4l2loopback exclusive_caps=1 card_label="URDP Tablet Camera"
@@ -239,7 +244,9 @@ gereken **tek bir port** vardır (varsayılan 1701).
   düz HTTP'de kalır; mikrofon ve kamera sunulmaz.
 - **Ekran açık kalır.** Sayfa ekranı uyanık tutma kilidi alır, ayrıca
   görüntünün arkasında küçük, sessiz bir video oynatır; kilit olmayan yerde
-  de Android ekranı karartmaz.
+  de Android ekranı karartmaz. Sayfa görünmezken (tabletin ekranı kapalı,
+  önde başka bir uygulama) görüntü gönderilmez; geri gelince en yenisi
+  hemen gelir.
 - **Erişim.** Sayfa dosyaları dışında her şey kod ister. Kod adresin `#`
   kısmında taşınır (sunucuya ve Referer'a gitmez), sonra tablet tarayıcısında
   saklanır. Kodun kendisi ağdan hiç geçmez: sayfa tek kullanımlık bir soruyu
@@ -332,11 +339,16 @@ Aynı yoklamayı Genel sekmesindeki **Sına** düğmesiyle bağlanmadan önce de
 - Sertifika sorusu bir uçbirim olmadığı için ekranda gösterilemez; **Gelişmiş**
   sekmesindeki politika önceden belirlenir. "Beni uyar" sertifikayı ilk
   bağlantıda kaydeder (TOFU) ve sonradan değişirse bağlantıyı reddeder.
-- Dinamik çözünürlük ve pencereye sığdırma yalnızca tek monitörlü pencere
-  modunda çalışır; çoklu monitörde RDP bunu desteklemez.
+- Pencereye sığdırma yalnızca tek monitörlü pencere modunda çalışır ve
+  dinamik çözünürlükle birlikte asla (FreeRDP bu ikisini birlikte kabul etmez;
+  dinamik çözünürlük kazanır). Çoklu monitörde dinamik çözünürlük, bir monitör
+  eklenince, çıkarılınca ya da boyutu değişince uzak bilgisayara bildirir.
 - Wayland'de FreeRDP'nin X11 istemcisi (XWayland üzerinden) kullanılır. Native
   Wayland istemcisi `wlfreerdp3` çoklu monitörü düzgün desteklemediği için
-  tercih edilmez.
+  tercih edilmez. XWayland klavye düzenini hep ABD İngilizcesi bildirir; bu
+  yüzden **Klavye düzeni: Otomatik** seçiliyken URDP düzeni masaüstüne (KDE,
+  GNOME ya da systemd-localed) sorup iletir; yoksa Windows İngilizceye
+  (ABD) geçerdi.
 
 ## Geliştirme
 

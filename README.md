@@ -215,8 +215,10 @@ reachable from the network.
   a source remapped from it) and makes it the default input while sharing
   runs, so calls and recordings hear the tablet. The browser asks once for
   the microphone and cleans the sound first: its echo cancelling keeps the
-  computer's sound, playing from the tablet, out of it. The previous input
-  comes back when sharing stops.
+  computer's sound, playing from the tablet, out of it. The tablet records
+  only while a program here records from that input (a few seconds longer,
+  so a program that reopens it does not toggle it), which spares its
+  battery. The previous input comes back when sharing stops.
 - **Camera.** With **Camera: The tablet's front/back camera**, the page
   sends what that camera sees as JPEGs (up to 30 a second), and GStreamer
   turns them into a 1280 × 720 camera on this computer, "URDP Tablet
@@ -225,8 +227,10 @@ reachable from the network.
   writable, URDP uses it (never another program's loopback camera),
   and every program sees the camera. Without one, URDP makes a PipeWire
   camera, which programs that use PipeWire see (OBS, Firefox, KDE's own)
-  and others do not. To load the module (as root; the second line keeps it
-  after a restart):
+  and others do not. With the `v4l2loopback` camera the tablet's camera runs
+  only while a program here has it open; the PipeWire camera cannot tell,
+  so the tablet's camera runs while sharing runs. To load the module (as
+  root; the second line keeps it after a restart):
 
   ```bash
   sudo modprobe v4l2loopback exclusive_caps=1 card_label="URDP Tablet Camera"
@@ -242,7 +246,9 @@ reachable from the network.
   HTTP and the microphone and camera are not offered.
 - **Screen stays on.** The page holds a screen wake lock and also plays a
   tiny silent video behind the picture, which keeps Android from dimming the
-  tablet where the wake lock is not available.
+  tablet where the wake lock is not available. While the page is hidden (the
+  tablet's screen off, another app in front) no pictures are sent; the
+  newest comes at once when it is back.
 - **Access.** Everything but the page files needs the code, which travels in
   the URL fragment (never sent to the server or in a Referer) and is then
   kept in the tablet browser. The code itself never crosses the network: the
@@ -335,11 +341,16 @@ The **Test** button on the General tab runs the same probe before you connect.
   terminal; the policy is chosen in advance on the **Advanced** tab. "Warn me"
   stores the certificate on first connect (TOFU) and refuses the connection if
   it later changes.
-- Dynamic resolution and smart sizing only work for a single monitor in
-  windowed mode; RDP does not support them with multiple monitors.
+- Smart sizing works only for a single monitor in windowed mode, and never
+  together with dynamic resolution (FreeRDP refuses the pair; dynamic
+  resolution wins). With multiple monitors, dynamic resolution tells the
+  remote computer when a monitor is added, removed or resized.
 - On Wayland, FreeRDP's X11 client is used through XWayland. The native Wayland
   client `wlfreerdp3` is avoided because its multi-monitor support is not
-  reliable.
+  reliable. XWayland always reports the keyboard layout as US English, so
+  with **Keyboard layout: Automatic** URDP asks the desktop (KDE, GNOME or
+  systemd-localed) for the layout and passes it on; otherwise Windows would
+  switch to English (United States).
 
 ## Development
 

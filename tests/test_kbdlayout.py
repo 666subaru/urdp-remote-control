@@ -144,6 +144,54 @@ class UseWatchTest(unittest.TestCase):
         demand.update(True)
         self.assertEqual([True, False], seen)
 
+    def test_demand_ignores_a_timer_that_was_replaced(self):
+        # The hold ran out at the very moment the device was opened again:
+        # the timer fired, but update(True) had already taken it back.
+        seen = []
+        demand = tabletuse.Demand(seen.append, hold=60)
+        demand.update(True)
+        demand.update(False)
+        fired = demand._timer
+        demand.update(True)                 # cancels; fired is no longer it
+        demand._timer = None
+        with unittest.mock.patch.object(threading, "current_thread",
+                                        return_value=fired):
+            demand._release()
+        self.assertEqual([True], seen)
+        self.assertTrue(demand.wanted)
+        demand.close()
+
+    def test_mic_events_that_concern_us(self):
+        watch = tabletuse.MicWatch("urdp_tablet_mic", lambda on: None)
+        self.assertTrue(watch._concerns_us(b"Event 'change' on source #3\n"))
+        watch._index = "62"
+        self.assertFalse(watch._concerns_us(b"Event 'change' on source #3\n"))
+        self.assertFalse(watch._concerns_us(b"Event 'change' on source #620\n"))
+        self.assertTrue(watch._concerns_us(b"Event 'change' on source #62\n"))
+        self.assertTrue(watch._concerns_us(
+            b"Event 'new' on source-output #90\n"))
+        self.assertEqual((True, "62"), tabletuse.source_state(
+            "62\turdp_tablet_mic\tPipeWire\tx\tRUNNING\n", "urdp_tablet_mic"))
+
+
+class StaleWatcherTest(unittest.TestCase):
+    def test_a_stopped_watcher_has_no_say(self):
+        from urdp import tablet
+        owner = unittest.mock.Mock()
+        owner._tell_lock = threading.Lock()
+        owner._mic_bridge = owner._camera_bridge = None
+        current, old = object(), object()
+        owner._mic_watch = owner._camera_watch = current
+        owner._mic_wanted = owner._camera_wanted = False
+        tablet.TabletScreen._mic_use(owner, True, old)
+        tablet.TabletScreen._camera_use(owner, True, old)
+        self.assertFalse(owner._mic_wanted)
+        self.assertFalse(owner._camera_wanted)
+        tablet.TabletScreen._mic_use(owner, True, current)
+        tablet.TabletScreen._camera_use(owner, True, current)
+        self.assertTrue(owner._mic_wanted)
+        self.assertTrue(owner._camera_wanted)
+
 
 if __name__ == "__main__":
     unittest.main()

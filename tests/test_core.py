@@ -411,6 +411,20 @@ class RdpFileTest(unittest.TestCase):
         # A file may not turn certificate checking off.
         self.assertEqual(profile.cert_policy, "warn")
 
+    def test_editor_keeps_dynamic_resolution_over_smart_sizing(self):
+        # As the command does: opening and saving must not swap them.
+        from PyQt6.QtWidgets import QApplication
+        from urdp.tab_display import DisplayTab
+        global _qt_app
+        _qt_app = QApplication.instance() or QApplication([])
+        tab = DisplayTab()
+        tab.load(Profile(host="pc", multimon=False, display_mode="custom",
+                         dynamic_resolution=True, smart_sizing=True))
+        saved = Profile(host="pc")
+        tab.save(saved)
+        self.assertTrue(saved.dynamic_resolution)
+        self.assertFalse(saved.smart_sizing)
+
     def test_risky_import_is_listed_and_can_be_undone(self):
         from PyQt6.QtWidgets import QApplication
         from urdp.mainwindow import ImportReviewDialog

@@ -1446,11 +1446,15 @@ class TabletScreen(QObject):
             mic = tabletmic.Microphone()
             self._mic = mic if mic.start() else None
             if self._mic is not None:
-                watch = tabletuse.MicWatch(tabletmic.SOURCE, self._mic_use)
-                # Without pactl's events the tablet records all the time,
-                # as it did before it could tell.
-                self._mic_watch = watch if watch.start() else None
-                if self._mic_watch is None:
+                watch = tabletuse.MicWatch(
+                    tabletmic.SOURCE, lambda on: self._mic_use(on, watch))
+                with self._tell_lock:
+                    self._mic_watch, self._mic_wanted = watch, False
+                if not watch.start():
+                    # Without pactl's events the tablet records all the
+                    # time, as it did before it could tell.
+                    with self._tell_lock:
+                        self._mic_watch = None
                     self._mic_use(True)
 
     def set_mic(self, mic: str) -> None:
@@ -1471,10 +1475,11 @@ class TabletScreen(QObject):
             self._close_mic()
 
     def _close_mic(self) -> None:
-        watch, self._mic_watch = self._mic_watch, None
+        with self._tell_lock:
+            watch, self._mic_watch = self._mic_watch, None
+            self._mic_wanted = False
         if watch is not None:
             watch.stop()
-        self._mic_wanted = False
         with self._lock:
             bridge, self._mic_bridge = self._mic_bridge, None
         if bridge is not None:
@@ -1506,9 +1511,12 @@ class TabletScreen(QObject):
         if mic is not None and bridge is self._mic_bridge:
             mic.write(piece)
 
-    def _mic_use(self, wanted: bool) -> None:
-        """From the watcher's thread: start or stop the tablet's recording."""
+    def _mic_use(self, wanted: bool, watch=None) -> None:
+        """From the watcher's thread: start or stop the tablet's recording.
+        A watcher that has been replaced or stopped has no say any more."""
         with self._tell_lock:
+            if watch is not None and watch is not self._mic_watch:
+                return
             self._mic_wanted = wanted
             _tell(self._mic_bridge, wanted)
 
@@ -1533,15 +1541,19 @@ class TabletScreen(QObject):
                 and self._server is not None and self._server.tls is not None):
             camera = tabletcamera.Camera()
             self._camera = camera if camera.start() else None
-            watch = None
-            if self._camera is not None and self._camera.kind == "v4l2":
-                watch = tabletuse.CameraWatch(
-                    self._camera.device, self._camera.writers,
-                    self._camera_use)
-                watch = watch if watch.start() else None
-            self._camera_watch = watch
-            if self._camera is not None and watch is None:
-                self._camera_use(True)          # cannot tell: always on
+            if self._camera is not None:
+                watching = False
+                if self._camera.kind == "v4l2":
+                    watch = tabletuse.CameraWatch(
+                        self._camera.device, self._camera.writers,
+                        lambda on: self._camera_use(on, watch))
+                    with self._tell_lock:
+                        self._camera_watch, self._camera_wanted = watch, False
+                    watching = watch.start()
+                if not watching:
+                    with self._tell_lock:
+                        self._camera_watch = None
+                    self._camera_use(True)      # cannot tell: always on
 
     def set_camera(self, camera: str) -> None:
         """Like set_sound; the page reconnects to learn about it."""
@@ -1562,10 +1574,11 @@ class TabletScreen(QObject):
             self._close_camera()
 
     def _close_camera(self) -> None:
-        watch, self._camera_watch = self._camera_watch, None
+        with self._tell_lock:
+            watch, self._camera_watch = self._camera_watch, None
+            self._camera_wanted = False
         if watch is not None:
             watch.stop()
-        self._camera_wanted = False
         with self._lock:
             bridge, self._camera_bridge = self._camera_bridge, None
         if bridge is not None:
@@ -1595,9 +1608,11 @@ class TabletScreen(QObject):
         if camera is not None and bridge is self._camera_bridge:
             camera.write(picture)
 
-    def _camera_use(self, wanted: bool) -> None:
+    def _camera_use(self, wanted: bool, watch=None) -> None:
         """From the watcher's thread, like _mic_use."""
         with self._tell_lock:
+            if watch is not None and watch is not self._camera_watch:
+                return
             self._camera_wanted = wanted
             _tell(self._camera_bridge, wanted)
 

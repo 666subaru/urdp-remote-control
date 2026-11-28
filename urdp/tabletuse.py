@@ -34,13 +34,18 @@ _IN_OPEN, _IN_CLOSE_WRITE, _IN_CLOSE_NOWRITE = 0x20, 0x08, 0x10
 _IN_CLOEXEC, _IN_NONBLOCK = 0o2000000, 0o4000
 
 
-def source_running(listing: str, name: str) -> bool:
-    """From ``pactl list short sources``: is source *name* RUNNING?"""
+def source_state(listing: str, name: str) -> tuple[bool, str]:
+    """From ``pactl list short sources``: (is source *name* RUNNING, its
+    index or "" when it is not there)."""
     for line in listing.splitlines():
         parts = line.split("\t")
         if len(parts) >= 5 and parts[1] == name:
-            return parts[4].strip() == "RUNNING"
-    return False
+            return parts[4].strip() == "RUNNING", parts[0].strip()
+    return False, ""
+
+
+def source_running(listing: str, name: str) -> bool:
+    return source_state(listing, name)[0]
 
 
 def device_users(device: str, ignore: set[int], proc: str = "/proc") -> set[int]:
@@ -71,7 +76,8 @@ def device_users(device: str, ignore: set[int], proc: str = "/proc") -> set[int]
 
 class Demand:
     """Turns "in use now" into "the tablet should record": on at once, off
-    only after :data:`HOLD` seconds without use."""
+    only after :data:`HOLD` seconds without use.  *on_change* is called with
+    the lock held, so the calls arrive in the order the state changed."""
 
     def __init__(self, on_change: Callable[[bool], None],
                  hold: float = HOLD) -> None:
@@ -87,28 +93,28 @@ class Demand:
             if self._closed:
                 return
             if busy:
+                # A timer that already fired is no longer ours: _release
+                # sees that and does nothing.
                 if self._timer is not None:
                     self._timer.cancel()
                     self._timer = None
-                if self.wanted:
-                    return
-                self.wanted = True
-            else:
-                if not self.wanted or self._timer is not None:
-                    return
-                self._timer = threading.Timer(self.hold, self._release)
-                self._timer.daemon = True
-                self._timer.start()
-                return
-        self.on_change(True)
+                if not self.wanted:
+                    self.wanted = True
+                    self.on_change(True)
+            elif self.wanted and self._timer is None:
+                timer = threading.Timer(self.hold, self._release)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
 
     def _release(self) -> None:
         with self._lock:
-            self._timer = None
-            if self._closed or not self.wanted:
+            if (self._closed or not self.wanted
+                    or self._timer is not threading.current_thread()):
                 return
+            self._timer = None
             self.wanted = False
-        self.on_change(False)
+            self.on_change(False)
 
     def close(self) -> None:
         with self._lock:
@@ -118,6 +124,13 @@ class Demand:
                 self._timer = None
 
 
+#: Runs ``pactl subscribe`` until its standard input closes, which happens
+#: when URDP stops it and also when URDP dies: pactl itself ignores a closed
+#: pipe and would stay connected to the sound server for good.
+_SUBSCRIBE = ('pactl subscribe & child=$!; '
+              'cat >/dev/null; kill "$child" 2>/dev/null; wait "$child"')
+
+
 class MicWatch:
     """Watches the PulseAudio/PipeWire source named *source*."""
 
@@ -125,6 +138,7 @@ class MicWatch:
         self.source = source
         self.demand = Demand(on_change)
         self._process: subprocess.Popen | None = None
+        self._index = ""
 
     def _check(self) -> None:
         try:
@@ -133,14 +147,23 @@ class MicWatch:
                 text=True, timeout=5, env={**os.environ, "LC_ALL": "C"}).stdout
         except (OSError, subprocess.SubprocessError):
             return
-        self.demand.update(source_running(listing, self.source))
+        running, self._index = source_state(listing, self.source)
+        self.demand.update(running)
+
+    def _concerns_us(self, events: bytes) -> bool:
+        """Recording streams come and go as source-outputs; a change on a
+        source matters only when it is ours (others change all the time,
+        a browser's gain control for one)."""
+        ours = f"on source #{self._index}\n".encode() if self._index else None
+        return b"on source-output" in events or (
+            ours is not None and ours in events) or not self._index
 
     def start(self) -> bool:
         try:
             self._process = subprocess.Popen(
-                ["pactl", "subscribe"], stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True,
-                env={**os.environ, "LC_ALL": "C"})
+                ["/bin/sh", "-c", _SUBSCRIBE], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"}, start_new_session=True)
         except OSError:
             return False
         threading.Thread(target=self._run, args=(self._process,),
@@ -148,18 +171,48 @@ class MicWatch:
         return True
 
     def _run(self, process: subprocess.Popen) -> None:
+        fd = process.stdout.fileno()
         self._check()
-        for line in process.stdout:
-            # "Event 'change' on source #12", "... on source-output #40"
-            if " on source" in line and process is self._process:
-                self._check()
+        pending = b""
+        try:
+            while True:
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                # One look after a burst of events is enough.
+                while select.select([fd], [], [], 0.2)[0]:
+                    more = os.read(fd, 4096)
+                    if not more:
+                        break
+                    data += more
+                lines = pending + data
+                pending = lines[lines.rfind(b"\n") + 1:]
+                if process is self._process and self._concerns_us(lines):
+                    self._check()
+        except OSError:
+            pass
         process.stdout.close()
+        if process is self._process:
+            # The sound server went away (a restart): without events the
+            # state would freeze, so record as before, all the time.
+            self.demand.update(True)
 
     def stop(self) -> None:
         self.demand.close()
         process, self._process = self._process, None
-        if process is not None:
-            process.terminate()
+        if process is None:
+            return
+        try:
+            process.stdin.close()               # the wrapper kills pactl
+        except OSError:
+            pass
+        try:
+            process.wait(2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, 15)
+            except OSError:
+                pass
             try:
                 process.wait(2)
             except subprocess.TimeoutExpired:
@@ -226,6 +279,8 @@ class CameraWatch:
             pass
         finally:
             os.close(fd)
+        if not self._stop.is_set():
+            self.demand.update(True)            # cannot tell any more: on
 
     def stop(self) -> None:
         self.demand.close()

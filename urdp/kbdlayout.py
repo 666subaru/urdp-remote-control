@@ -66,7 +66,7 @@ def klid(layout: str, variant: str = "") -> str:
 def _run(arguments: list[str]) -> str:
     try:
         result = subprocess.run(arguments, capture_output=True, text=True,
-                                timeout=3)
+                                timeout=1)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout if result.returncode == 0 else ""

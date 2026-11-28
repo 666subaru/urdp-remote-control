@@ -226,8 +226,10 @@ class DisplayTab(TabPage):
         self.scale.setCurrentIndex(index if index >= 0 else 0)
 
         self.floatbar.setChecked(p.floatbar)
-        self.dynamic_resolution.setChecked(p.dynamic_resolution)
+        # Smart sizing first: when a profile has both, dynamic resolution
+        # wins here as it does in the command (its toggle unticks the other).
         self.smart_sizing.setChecked(p.smart_sizing)
+        self.dynamic_resolution.setChecked(p.dynamic_resolution)
         self.decorations.setChecked(p.decorations)
         self._update_enabled()
 
