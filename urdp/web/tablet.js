@@ -280,8 +280,10 @@ function startSound() {
 // 10 ms pieces of 48 kHz 16-bit mono (micworklet.js cuts them).  The browser
 // cleans it first: its echo cancelling keeps the computer's sound, playing
 // from this tablet, out of it.  Browsers allow the microphone only over
-// HTTPS.  The microphone stays open across reconnects, so the browser asks
-// once; when the computer turns it off, it is closed.
+// HTTPS.  It records only while a program on the computer listens: the
+// computer says "on" and "off" on the socket, so an unused microphone does
+// not cost battery.  It stays open across reconnects; when the computer
+// turns it off in the settings, it is closed.
 let micSock = null;
 let micCtx = null;
 let micStream = null;
@@ -318,19 +320,25 @@ function openMic(ticket) {
   const sock = new WebSocket(`${scheme}://${location.host}/mic?t=${ticket}`);
   sock.binaryType = 'arraybuffer';
   sock.addEventListener('open', () => { micSock = sock; soundHint(); });
+  sock.addEventListener('message', (ev) => {
+    if (ev.data === 'on') startMic(sock);
+    else if (ev.data === 'off') { stopMic(); soundHint(); }
+  });
   sock.addEventListener('close', () => { if (micSock === sock) micSock = null; soundHint(); });
   sock.addEventListener('error', () => sock.close());
-  if (!micSetup) {
-    const gen = micGen;
-    micSetup = setupMic().then(() => { micRefused = false; soundHint(); }, () => {
-      if (gen !== micGen) return;
-      stopMic();
-      micRefused = true;                   // said for a while, then dropped
-      soundHint();
-      setTimeout(() => { micRefused = false; soundHint(); }, 5000);
-      sock.close();
-    });
-  }
+}
+
+function startMic(sock) {
+  if (micSetup) return;
+  const gen = micGen;
+  micSetup = setupMic().then(() => { micRefused = false; soundHint(); }, () => {
+    if (gen !== micGen) return;
+    stopMic();
+    micRefused = true;                     // said for a while, then dropped
+    soundHint();
+    setTimeout(() => { micRefused = false; soundHint(); }, 5000);
+    sock.close();
+  });
 }
 
 function stopMic() {
@@ -344,7 +352,8 @@ function stopMic() {
 // What the camera sees goes to the computer's "URDP Tablet Camera" as JPEGs,
 // up to 30 a second.  One picture is made at a time, and none while the
 // last ones are still on their way, so a slow network gets fewer pictures,
-// not older ones.  Like the microphone, the camera stays open across
+// not older ones.  Like the microphone, the camera runs only while a program
+// on the computer uses it ("on" / "off" on the socket), and stays open across
 // reconnects (unless the computer asks for the other one).
 let camSock = null;
 let camStream = null;
@@ -409,20 +418,26 @@ function openCamera(ticket, facing) {
   const sock = new WebSocket(`${scheme}://${location.host}/camera?t=${ticket}`);
   sock.binaryType = 'arraybuffer';
   sock.addEventListener('open', () => { camSock = sock; });
+  sock.addEventListener('message', (ev) => {
+    if (ev.data === 'on') startCamera(sock, facing);
+    else if (ev.data === 'off') stopCamera();
+  });
   sock.addEventListener('close', () => { if (camSock === sock) camSock = null; });
   sock.addEventListener('error', () => sock.close());
-  if (!camSetup) {
-    camFacing = facing;
-    const gen = camGen;
-    camSetup = setupCamera(facing).then(() => { camRefused = false; soundHint(); }, () => {
-      if (gen !== camGen) return;
-      stopCamera();
-      camRefused = true;                   // said for a while, then dropped
-      soundHint();
-      setTimeout(() => { camRefused = false; soundHint(); }, 5000);
-      sock.close();
-    });
-  }
+}
+
+function startCamera(sock, facing) {
+  if (camSetup) return;
+  camFacing = facing;
+  const gen = camGen;
+  camSetup = setupCamera(facing).then(() => { camRefused = false; soundHint(); }, () => {
+    if (gen !== camGen) return;
+    stopCamera();
+    camRefused = true;                     // said for a while, then dropped
+    soundHint();
+    setTimeout(() => { camRefused = false; soundHint(); }, 5000);
+    sock.close();
+  });
 }
 
 function stopCamera() {

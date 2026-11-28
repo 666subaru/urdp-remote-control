@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
-from . import fileshim
+from . import fileshim, kbdlayout
 from .i18n import _
 from .profile import Profile
 from .rdpcmd import build_command, find_client
@@ -102,8 +102,9 @@ class Session(QObject):
         self._stderr = []
         self._reported = False
         self._file_fix_note = ""
+        layout = "" if profile.kbd_layout else kbdlayout.detect()
         self.command = build_command(profile, with_password=bool(password),
-                                     client=client)
+                                     client=client, local_layout=layout)
 
         process = QProcess(self)
         if profile.clipboard:

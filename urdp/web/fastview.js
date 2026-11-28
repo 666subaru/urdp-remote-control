@@ -1,9 +1,11 @@
 // The fast picture: the computer sends the screen as JPEGs over a WebSocket,
 // and each is drawn as it arrives.  When frames come faster than the tablet
 // decodes them, only the newest waits, so the picture never lags behind.
-// It offers what tablet.js uses of noVNC's RFB (the canvas, connect and
-// disconnect events, disconnect()), so the rest of the page works the same
-// with either picture.
+// While the page is hidden (the tablet's screen off, another app in front)
+// it tells the computer to pause, so no pictures are sent and decoded for
+// nobody.  It offers what tablet.js uses of noVNC's RFB (the canvas, connect
+// and disconnect events, disconnect()), so the rest of the page works the
+// same with either picture.
 export default class FastView extends EventTarget {
   constructor(target, url) {
     super();
@@ -20,8 +22,15 @@ export default class FastView extends EventTarget {
     this._sock = new WebSocket(url);
     this._sock.binaryType = 'arraybuffer';
     this._sock.addEventListener('message', (ev) => this._frame(ev.data));
+    this._sock.addEventListener('open', () => { if (document.hidden) this._tell('pause'); });
+    this._shown = () => this._tell(document.hidden ? 'pause' : 'resume');
+    document.addEventListener('visibilitychange', this._shown);
     this._sock.addEventListener('close', () => this._closed());
     this._sock.addEventListener('error', () => this._sock.close());
+  }
+
+  _tell(word) {
+    if (this._sock.readyState === WebSocket.OPEN) this._sock.send(word);
   }
 
   _frame(data) {
@@ -73,6 +82,7 @@ export default class FastView extends EventTarget {
     if (this._gone) return;
     this._gone = true;
     window.removeEventListener('resize', this._fit);
+    document.removeEventListener('visibilitychange', this._shown);
     this._canvas.remove();
     this.dispatchEvent(new Event('disconnect'));
   }

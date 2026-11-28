@@ -13,7 +13,9 @@ the tablet stands upright) and hands them on:
   others do not.
 
 The camera is there while sharing runs; before the first picture, and
-while no tablet sends one, it shows the last picture (black at first).
+while no tablet sends one, it shows the last picture (black at first).  The
+tablet's own camera runs only while a program here has the v4l2loopback
+device open (see ``tabletuse``).
 """
 
 from __future__ import annotations
@@ -137,6 +139,8 @@ class Camera:
         self._lock = threading.Lock()
         #: "v4l2" or "pipewire" while running
         self.kind = ""
+        #: the v4l2loopback device written to ("" for PipeWire)
+        self.device = ""
 
     @property
     def running(self) -> bool:
@@ -163,10 +167,16 @@ class Camera:
         os.set_blocking(fd, False)
         self._process = process
         self.kind = "v4l2" if device else "pipewire"
+        self.device = device
         black = _black()
         if black:
             self.write(black)
         return True
+
+    def writers(self) -> set[int]:
+        """Our own process on the device, which is not a program using it."""
+        process = self._process
+        return {process.pid} if process is not None else set()
 
     def write(self, picture: bytes) -> None:
         """One JPEG from the tablet (any thread).  Written whole or not at
@@ -201,7 +211,7 @@ class Camera:
     def stop(self) -> None:
         with self._lock:
             process, self._process = self._process, None
-        self.kind = ""
+        self.kind = self.device = ""
         if process is not None:
             try:
                 process.stdin.close()

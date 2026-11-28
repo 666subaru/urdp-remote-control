@@ -14,7 +14,8 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QScrollArea, QStatusBar, QTabWidget, QVBoxLayout,
                              QWidget)
 
-from . import capabilities, deps, i18n, keyring, probe, rdpfile, store, tablet
+from . import (capabilities, deps, i18n, kbdlayout, keyring, probe, rdpfile,
+               store, tablet)
 from .depsdialog import DepsDialog
 from .i18n import _
 from .profile import Profile
@@ -644,7 +645,8 @@ class MainWindow(QMainWindow):
 
     def show_command(self) -> None:
         profile = self._collect()
-        CommandDialog(command_string(profile), self).exec()
+        layout = "" if profile.kbd_layout else kbdlayout.detect()
+        CommandDialog(command_string(profile, local_layout=layout), self).exec()
 
     def show_help(self) -> None:
         QMessageBox.information(

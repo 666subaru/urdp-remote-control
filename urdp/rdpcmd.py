@@ -85,11 +85,14 @@ def _display_args(p: Profile) -> list[str]:
     if p.scale in (140, 180):
         args += [f"/scale:{p.scale}", f"/scale-desktop:{p.scale}"]
 
-    # Resolution updates on window resize only make sense for a single windowed
-    # monitor -- the server rejects the combination with multimon.
-    if p.dynamic_resolution and not p.multimon and not p.span:
+    # Dynamic resolution follows the window, and with /multimon the monitors:
+    # FreeRDP 3 watches RandR then and sends the server the new layout when
+    # a monitor comes, goes or changes size.  With +span Windows sees one
+    # fixed monitor.  FreeRDP refuses it together with smart sizing, so the
+    # explicit resolution update wins.
+    if p.dynamic_resolution and not p.span:
         args.append("+dynamic-resolution")
-    if p.smart_sizing:
+    elif p.smart_sizing:
         args.append("/smart-sizing")
     if not p.decorations:
         args.append("-decorations")
@@ -99,7 +102,7 @@ def _display_args(p: Profile) -> list[str]:
     return args
 
 
-def _local_resource_args(p: Profile) -> list[str]:
+def _local_resource_args(p: Profile, local_layout: str = "") -> list[str]:
     args = _audio_args(p)
 
     if p.keyboard_mode == "remote":
@@ -108,8 +111,11 @@ def _local_resource_args(p: Profile) -> list[str]:
         args.append("-grab-keyboard")
     # "fullscreen" is FreeRDP's own default: grab only while fullscreen.
 
-    if p.kbd_layout:
-        args.append(f"/kbd:layout:{p.kbd_layout}")
+    # "Automatic" normally leaves the layout to FreeRDP; *local_layout* is
+    # what urdp.kbdlayout found where FreeRDP cannot look (Wayland).
+    layout = p.kbd_layout or local_layout
+    if layout:
+        args.append(f"/kbd:layout:{layout}")
 
     args.append("/clipboard" if p.clipboard else "-clipboard")
     if p.printers:
@@ -202,11 +208,14 @@ def _advanced_args(p: Profile) -> list[str]:
 
 
 def build_command(p: Profile, *, with_password: bool = True,
-                  client: str | None = None) -> list[str]:
+                  client: str | None = None,
+                  local_layout: str = "") -> list[str]:
     """Return the full argv for *p*.
 
     ``with_password`` only decides whether ``/from-stdin`` is appended; the
-    secret itself is written to the child's stdin later.
+    secret itself is written to the child's stdin later.  ``local_layout``
+    is the keyboard layout id to use when the profile says "Automatic"
+    (see :func:`urdp.kbdlayout.detect`).
     """
     argv = [client or find_client() or "xfreerdp3"]
 
@@ -219,7 +228,7 @@ def build_command(p: Profile, *, with_password: bool = True,
         argv.append(f"/d:{p.domain}")
 
     argv += _display_args(p)
-    argv += _local_resource_args(p)
+    argv += _local_resource_args(p, local_layout)
     argv += _experience_args(p)
     argv += _advanced_args(p)
 
@@ -269,10 +278,6 @@ def validate(p: Profile) -> list[Problem]:
         problems.append(Problem(
             _("Multiple monitors and screen spanning cannot be used together; "
               "multiple monitors wins.")))
-    if p.multimon and p.dynamic_resolution:
-        problems.append(Problem(
-            _("Dynamic resolution does not work with multiple monitors and is "
-              "ignored.")))
     if p.multimon and len(p.monitors) == 1:
         problems.append(Problem(
             _("Multiple monitors is on but only one monitor is selected.")))

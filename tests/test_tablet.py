@@ -190,6 +190,9 @@ class _Owner:
     camera_opened = tablet.TabletScreen.camera_opened
     camera_closed = tablet.TabletScreen.camera_closed
     camera_in = tablet.TabletScreen.camera_in
+    _mic_use = tablet.TabletScreen._mic_use
+    _camera_use = tablet.TabletScreen._camera_use
+    last_frame = tablet.TabletScreen.last_frame
 
     def __init__(self, vnc_port):
         self.vnc_port = vnc_port
@@ -217,6 +220,8 @@ class _Owner:
         self.seen_pictures = []
         self._camera = unittest.mock.Mock(write=self.seen_pictures.append)
         self._camera_bridge = None
+        self._mic_wanted = self._camera_wanted = False
+        self._tell_lock = threading.Lock()
         self.camera_facing = "user"
         self._video_ready = True
         self._last_frame = b""
@@ -484,6 +489,45 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.owner.clients[0], "127.0.0.1")       # status
         sock.sendall(bytes([0x88, 0x80]) + b"\0\0\0\0")
         sock.close()
+
+    def _say(self, sock, word):
+        mask = b"\x01\x02\x03\x04"
+        sock.sendall(bytes([0x81, 0x80 | len(word)]) + mask
+                     + tablet._unmask(word, mask))
+
+    def test_video_pauses_while_the_page_is_hidden(self):
+        self.owner._video_out(b"first")
+        sock, _, head = self._handshake(self._ticket(), "/video")
+        self.assertIn(" 101 ", head.splitlines()[0])
+        self.assertEqual(self._frame(sock), (0x82, b"first"))
+        self._say(sock, b"pause")
+        threading.Event().wait(0.3)
+        self.owner._video_out(b"while hidden")
+        sock.settimeout(1.0)
+        with self.assertRaises(socket.timeout):
+            sock.recv(1)
+        sock.settimeout(5)
+        self._say(sock, b"resume")            # the newest comes at once
+        self.assertEqual(self._frame(sock), (0x82, b"while hidden"))
+        sock.sendall(bytes([0x88, 0x80]) + b"\0\0\0\0")
+        sock.close()
+
+    def test_mic_and_camera_are_told_when_to_record(self):
+        for path, use in (("/mic", self.owner._mic_use),
+                          ("/camera", self.owner._camera_use)):
+            sock, _, head = self._handshake(self._ticket(), path)
+            self.assertIn(" 101 ", head.splitlines()[0])
+            self.assertEqual(self._frame(sock), (0x81, b"off"), path)
+            use(True)
+            self.assertEqual(self._frame(sock), (0x81, b"on"), path)
+            use(False)
+            self.assertEqual(self._frame(sock), (0x81, b"off"), path)
+            use(True)                         # a reconnect learns it at once
+            sock.sendall(bytes([0x88, 0x80]) + b"\0\0\0\0")
+            sock.close()
+            again, _, _ = self._handshake(self._ticket(), path)
+            self.assertEqual(self._frame(again), (0x81, b"on"), path)
+            again.close()
 
     def test_channels_from_before_new_code_are_turned_away(self):
         bridge = unittest.mock.Mock()

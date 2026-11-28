@@ -119,9 +119,11 @@ class DisplayTab(TabPage):
         self.floatbar = QCheckBox(
             _("Display the connection bar when I use the full screen"))
         self.dynamic_resolution = QCheckBox(
-            _("Update the resolution when the window is resized"))
+            _("Update the resolution when the window or the monitors change"))
         self.dynamic_resolution.setToolTip(
-            _("Only works for a single monitor in windowed mode."))
+            _("With all monitors in use, a monitor that is added, removed or "
+              "resized (the Second Screen, too) is passed on to the remote "
+              "computer."))
         self.smart_sizing = QCheckBox(
             _("Fit the remote desktop to the window (smart sizing)"))
         self.decorations = QCheckBox(_("Show the window frame"))
@@ -133,6 +135,11 @@ class DisplayTab(TabPage):
 
         self.slider.valueChanged.connect(self._update_size_label)
         self.multimon.toggled.connect(self._update_enabled)
+        # FreeRDP refuses the two together.
+        self.dynamic_resolution.toggled.connect(
+            lambda on: on and self.smart_sizing.setChecked(False))
+        self.smart_sizing.toggled.connect(
+            lambda on: on and self.dynamic_resolution.setChecked(False))
         self.span.toggled.connect(self._update_enabled)
         self.btn_refresh.clicked.connect(self.refresh_monitors)
 
@@ -194,7 +201,7 @@ class DisplayTab(TabPage):
         self.multimon_force.setEnabled(multi)
         self.slider.setEnabled(not (multi or spanning))
         self.size_label.setEnabled(not (multi or spanning))
-        self.dynamic_resolution.setEnabled(not (multi or spanning))
+        self.dynamic_resolution.setEnabled(not spanning)
         self.smart_sizing.setEnabled(not (multi or spanning))
 
     # ------------------------------------------------------------- TabPage

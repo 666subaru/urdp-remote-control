@@ -46,12 +46,38 @@ class CommandTest(unittest.TestCase):
                            width=1600, height=900))
         self.assertIn("/size:1600x900", got)
 
-    def test_dynamic_resolution_dropped_with_multimon(self):
+    def test_dynamic_resolution_with_multimon(self):
+        # FreeRDP 3 resends the monitor layout on RandR changes only with it.
         got = args(Profile(host="pc", multimon=True, dynamic_resolution=True))
-        self.assertNotIn("+dynamic-resolution", got)
+        self.assertIn("+dynamic-resolution", got)
         got = args(Profile(host="pc", multimon=False, display_mode="custom",
                            dynamic_resolution=True))
         self.assertIn("+dynamic-resolution", got)
+        got = args(Profile(host="pc", multimon=False, span=True,
+                           dynamic_resolution=True))
+        self.assertNotIn("+dynamic-resolution", got)
+
+    def test_dynamic_resolution_and_smart_sizing_never_together(self):
+        got = args(Profile(host="pc", multimon=False, display_mode="custom",
+                           dynamic_resolution=True, smart_sizing=True))
+        self.assertIn("+dynamic-resolution", got)
+        self.assertNotIn("/smart-sizing", got)
+        got = args(Profile(host="pc", multimon=False, display_mode="custom",
+                           smart_sizing=True))
+        self.assertIn("/smart-sizing", got)
+
+    def test_automatic_layout_uses_the_detected_one(self):
+        def layout_args(profile, local):
+            return build_command(profile, with_password=False, client="x",
+                                 local_layout=local)
+        self.assertIn("/kbd:layout:0x0000041F",
+                      layout_args(Profile(host="pc"), "0x0000041F"))
+        self.assertFalse(any(a.startswith("/kbd:")
+                             for a in layout_args(Profile(host="pc"), "")))
+        chosen = Profile(host="pc", kbd_layout="0x0001041F")
+        got = layout_args(chosen, "0x0000041F")
+        self.assertIn("/kbd:layout:0x0001041F", got)
+        self.assertNotIn("/kbd:layout:0x0000041F", got)
 
     def test_port_only_when_not_default(self):
         self.assertNotIn("/port:3389", args(Profile(host="pc")))
@@ -342,9 +368,7 @@ class ValidateTest(unittest.TestCase):
     def test_multimon_with_dynamic_resolution(self):
         problems = validate(Profile(host="pc", username="u", multimon=True,
                                     dynamic_resolution=True))
-        self.assertTrue(any("Dynamic resolution" in p.message
-                            for p in problems))
-        self.assertFalse(any(p.blocking for p in problems))
+        self.assertEqual([], problems)
 
 
 class RdpFileTest(unittest.TestCase):
