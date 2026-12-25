@@ -36,6 +36,7 @@ arayüzdür.** FreeRDP kurulu değilse hiçbir şey yapamaz, o yüzden ilk şart
 | GStreamer (`gst-launch-1.0`, PipeWire eklentisi; VA-API eklentileri isteğe bağlı) | İkinci ekran hızlı görüntü | Hayır |
 | `openssl`, `pacat` | İkinci ekran HTTPS ve mikrofon | Hayır |
 | GStreamer JPEG eklentileri; `v4l2loopback` isteğe bağlı | İkinci ekran kamera | Hayır |
+| `adb` (`android-tools`) | USB kablosuyla ikinci ekran | Hayır |
 
 FreeRDP **3** gerekiyor. FreeRDP 2 birçok seçeneği farklı yazar
 (`/cert-tofu`, `/monitor-list` gibi); uygulama eski bir sürüm bulursa durum
@@ -179,6 +180,17 @@ gereken **tek bir port** vardır (varsayılan 1701).
   ekran olur); "daha hafif" ölçeklemeyi atlar, böyle bir tablette pikselin dörtte birini gönderir. Tableti
   döndürmek ekranı yeniden boyutlandırır.
 - **Konum.** Mevcut ekranların sağı, solu, üstü ya da altı.
+- **USB kablosu.** Wi-Fi zayıfsa ya da hiç yoksa Android tablet kabloyu
+  kullanabilir. Tabletin geliştirici seçeneklerinden *USB hata ayıklama*'yı
+  açın, kabloyu takın ve paylaşım sürerken **USB Kablosuyla Bağlan**'a basın:
+  `adb reverse`, tabletin kendi `localhost:1701` adresini bu bilgisayara
+  bağlar, URDP de sayfayı tabletin tarayıcısında açar. Bir kez çalıştıktan
+  sonra tableti takmak yeter. Birden çok kullanıcısı olan tablette geliştirici
+  seçenekleri yalnız ana kullanıcıda bulunur; orada bir kez açıp bu
+  bilgisayara izin verin, hepsi için geçerli olur. Ağda fazladan bir şey
+  açılmaz, sayfa kodu yine sorar. Bir tablette hata ayıklama izni olan
+  bilgisayar onda neredeyse her şeyi yapabilir; yalnız kendi bilgisayarınıza
+  izin verin.
 - **Dokunma ve kalem.** `/dev/uinput` yazılabiliyorsa (logind çoğu sistemde
   masaüstü kullanıcısına verir) URDP tablet ekranı için sanal giriş aygıtları
   oluşturur. **Giriş** seçeneği davranışı belirler: *fare olarak*
@@ -194,9 +206,14 @@ gereken **tek bir port** vardır (varsayılan 1701).
 - **Görüntü.** *Hızlı* (varsayılan), sanal ekranı masaüstünün ekran
   paylaşım portalı üzerinden kaydeder: KDE bir kez hangi ekranın
   paylaşılacağını sorar (**URDP-Tablet**'i seçin; cevabı hatırlar),
-  GStreamer de her kareyi JPEG'e çevirir, mümkünse VA-API ile ekran kartında.
-  Tablet saniyede 60 kareye kadar, bir değişiklikten yaklaşık 20 ms sonra
-  görüntü alır; yavaş ağda daha az kare alır, eski kare almaz. *Uyumlu*,
+  GStreamer de her kareyi VA-API ile ekran kartında kodlar: ekran kartı ve
+  tabletin tarayıcısı yapabiliyorsa H.264 olarak (WebCodecs; HTTPS adresi ya
+  da USB kablosu ister), yoksa JPEG olarak, gerekirse işlemcide. Tablet
+  saniyede 60 kareye kadar, bir değişiklikten saniyenin yüzde birkaçı kadar
+  sonra görüntü alır. Sayfa her kareye cevap verir, URDP de ağın ne kadar
+  taşıdığını bundan öğrenir: yavaş ağda H.264 kareleri önce küçülür, sonra
+  seyrekleşir ama asla eskimez; ekran durunca görüntü yeniden netleşir.
+  *Uyumlu*,
   krfb'nin kendi VNC akışını kullanır; o saniyede en fazla 10 kare ve
   saniyenin onda biri geriden gönderir. GStreamer yoksa ya da paylaşım
   reddedilirse sayfa onu kullanır.
@@ -375,7 +392,7 @@ Kod düzeni:
 | `theme.py` / `widgets.py` | Karanlık tema ve ortak parçalar |
 | `tab_*.py` | Beş sekme |
 | `mainwindow.py` | Pencere, profil yönetimi, bağlanma akışı |
-| `tablet.py`, `tabletdialog.py`, `tabletaudio.py`, `tabletvideo.py`, `tabletmic.py`, `tabletcamera.py`, `tablettls.py`, `web/` | İkinci ekran: sanal ekran, web sunucusu, ses, hızlı görüntü, mikrofon, kamera, HTTPS, sayfa |
+| `tablet.py`, `tabletdialog.py`, `tabletaudio.py`, `tabletvideo.py`, `h264helper.py`, `tabletmic.py`, `tabletcamera.py`, `tabletcable.py`, `tablettls.py`, `web/` | İkinci ekran: sanal ekran, web sunucusu, ses, hızlı görüntü, mikrofon, kamera, USB kablosu, HTTPS, sayfa |
 | `qr.py` | Tablet adresi için küçük QR üreticisi |
 
 ## Lisans

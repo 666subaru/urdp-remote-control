@@ -35,6 +35,9 @@ HANDSHAKE_TIMEOUT = 15
 #: Seconds a tablet may leave what is sent untaken before it is dropped, and
 #: how long what is left is still offered once the server side is done.
 STALL, LINGER = 30, 10
+#: Bytes that may wait between the handler and the pump, and unsent in the
+#: kernel (see ``keep_short``).
+WAITING = 64 * 1024
 _CHUNK = 256 * 1024
 
 
@@ -96,6 +99,24 @@ def fingerprint() -> str:
     return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
 
 
+def keep_short(sock: socket.socket) -> None:
+    """Lets only a little wait unsent on *sock*, a connection to the tablet.
+    The kernel's own buffer grows to megabytes: on a slow Wi-Fi every new
+    picture then queues behind older ones and the tablet shows the screen as
+    it was a second ago.  With a short queue the sender waits instead, and
+    what it sends next is the newest picture."""
+    for option, value in (
+            (socket.TCP_NODELAY, 1),
+            (getattr(socket, "TCP_NOTSENT_LOWAT", 25), WAITING),
+            # Keeps the queue in the Wi-Fi itself short too, and does not
+            # take every lost packet for a full line.
+            (getattr(socket, "TCP_CONGESTION", 13), b"bbr")):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:                   # an older kernel: works without
+            pass
+
+
 def is_tls(sock: socket.socket) -> bool:
     """Whether the client opened with a TLS handshake (it speaks first)."""
     sock.settimeout(HANDSHAKE_TIMEOUT)
@@ -112,6 +133,7 @@ def unwrap(sock: socket.socket, made: ssl.SSLContext,
     sock.settimeout(HANDSHAKE_TIMEOUT)
     tls = made.wrap_socket(sock, server_side=True)
     inner, outer = socket.socketpair()
+    inner.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, WAITING // 2)
     try:
         threading.Thread(target=_pump, args=(tls, outer, on_end),
                          daemon=True).start()

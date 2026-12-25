@@ -126,6 +126,14 @@ class TabletDialog(QDialog):
         self.others = hint("")
         self.others.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.others)
+        self.btn_cable = QPushButton(_("Connect by USB Cable"))
+        layout.addWidget(self.btn_cable, 0, Qt.AlignmentFlag.AlignCenter)
+        self.cable_note = hint("")
+        # It can hold what the tablet calls itself.
+        self.cable_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.cable_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cable_note.setVisible(False)
+        layout.addWidget(self.cable_note)
         self.tls_note = hint(_(
             "The first time, the tablet's browser warns that the connection "
             "is not private: this computer made its own certificate. Choose "
@@ -176,6 +184,9 @@ class TabletDialog(QDialog):
         self.btn_copy.clicked.connect(self._copy)
         self.btn_code.clicked.connect(self._new_code)
         self.btn_start.clicked.connect(self._toggle)
+        self.btn_cable.clicked.connect(self.screen_.connect_cable)
+        self.screen_.cable.changed.connect(self._show_cable)
+        self._show_cable(self.screen_.cable.state, self.screen_.cable.detail)
         self.screen_.state_changed.connect(self._show_state)
         self.screen_.notice.connect(self._show_notice)
         self._show_state(self.screen_.state, self.screen_.detail)
@@ -259,6 +270,26 @@ class TabletDialog(QDialog):
         self.picture_note.setVisible(bool(text))
         self.adjustSize()
 
+    def _show_cable(self, state: str, detail: str) -> None:
+        texts = {
+            "looking": _("Looking for the tablet on the cable…"),
+            "missing": _("The cable needs the adb tool: install the package "
+                         "android-tools (Debian, Ubuntu: adb)."),
+            "none": _("No tablet was found on the cable. Turn on USB "
+                      "debugging in the tablet's developer options, then "
+                      "plug it in."),
+            "ask": _("Allow USB debugging on the tablet's screen."),
+            "ready": _("The cable leads to {device}. If its browser did not "
+                       "open, open {address} there."),
+            "failed": _("The cable did not work: {error}")}
+        self.cable_note.setText(texts.get(state, "").format(
+            device=detail, error=detail,
+            address=self.screen_.url("localhost").split("#", 1)[0]
+            if state == "ready" else ""))
+        self.cable_note.setVisible(state in texts)
+        self.btn_cable.setEnabled(state != "looking")
+        self.adjustSize()
+
     def _show_state(self, state: str, detail: str) -> None:
         running = self.screen_.running
         self.btn_start.setText(_("Stop") if running else _("Start"))
@@ -266,12 +297,15 @@ class TabletDialog(QDialog):
                        self.port_box):
             widget.setEnabled(not running)
         # The code is only worth scanning while something answers it.
-        for widget in (self.code_image, self.address, self.btn_copy):
+        for widget in (self.code_image, self.address, self.btn_copy,
+                       self.btn_cable):
             widget.setVisible(running)
         self.tls_note.setVisible(running and self._url().startswith("https:"))
         self.camera_note.setVisible(self.screen_.camera_kind == "pipewire")
         self.others.setVisible(running and len(self.addresses) > 1)
         self.adjustSize()
+        if detail == "127.0.0.1":               # through the cable
+            detail = "USB"
         texts = {"stopped": _("Stopped"),
                  "starting": _("Starting…"),
                  "waiting": _("Waiting for the tablet…"),

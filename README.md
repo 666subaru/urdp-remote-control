@@ -37,6 +37,7 @@ FreeRDP.** Without FreeRDP it can do nothing, so that is the first requirement.
 | GStreamer (`gst-launch-1.0`, PipeWire plugin; VA-API plugins optional) | Second screen fast picture | No |
 | `openssl`, `pacat` | Second screen HTTPS and microphone | No |
 | GStreamer JPEG plugins; `v4l2loopback` optional | Second screen camera | No |
+| `adb` (`android-tools`) | Second screen over a USB cable | No |
 
 FreeRDP **3** is required. FreeRDP 2 spells many options differently
 (`/cert-tofu`, `/monitor-list`); if an older version is found, the application
@@ -182,6 +183,16 @@ reachable from the network.
   1480 × 924 screen at 2×); "lighter" skips the scaling and sends a quarter of the pixels on such a tablet. Rotating
   the tablet re-sizes the screen.
 - **Position.** Right, left, above or below the existing screens.
+- **USB cable.** Where the Wi-Fi is poor, or there is none, an Android tablet
+  can use the cable. Turn on *USB debugging* in the tablet's developer
+  options, plug it in, and choose **Connect by USB Cable** while sharing
+  runs: `adb reverse` makes the tablet's own `localhost:1701` lead to this
+  computer, and URDP opens the page in the tablet's browser. Once that has
+  worked, plugging the tablet in is enough. On a tablet with several users
+  only the main one has developer options; turn it on and allow this computer
+  there once, and it holds for all of them. Nothing more is opened on the
+  network, and the page asks for the code as always. A computer that may
+  debug a tablet can do nearly anything on it, so allow only your own.
 - **Touch and pen.** When `/dev/uinput` is writable (logind grants it to the
   desktop user on most systems), URDP creates virtual input devices for the
   tablet screen. **Input** chooses how they behave: *as a mouse* (default;
@@ -197,10 +208,15 @@ reachable from the network.
   is view-only.
 - **Picture.** *Fast* (default) records the virtual screen through the
   desktop's screen-sharing portal: KDE asks once which screen to share
-  (choose **URDP-Tablet**; it remembers the answer), and GStreamer turns
-  each frame into a JPEG, on the GPU through VA-API when it can. The tablet
-  gets up to 60 frames a second about 20 ms after a change; over a slow
-  network it gets fewer frames, not older ones. *Compatible* uses krfb's own
+  (choose **URDP-Tablet**; it remembers the answer), and GStreamer encodes
+  each frame on the GPU through VA-API: as H.264 when the GPU and the
+  tablet's browser can (WebCodecs, which needs the HTTPS address or a USB
+  cable), else as JPEGs, on the CPU if need be. The tablet gets up to 60
+  frames a second a few hundredths of a second after a change. The page
+  answers every picture, from which URDP learns what the network carries:
+  over a slow one the H.264 pictures get smaller, then fewer, but never
+  older, and once the screen stands still the picture sharpens again.
+  *Compatible* uses krfb's own
   VNC stream, which sends at most 10 frames a second, a tenth of a second
   late. Without GStreamer, or when sharing is refused, the page uses that.
 - **Sound.** With **Sound: On the tablet**, URDP adds a "URDP Tablet"
@@ -377,7 +393,7 @@ integrity, and the tablet screen's sizing, layout, QR codes and web bridge.
 | `theme.py`, `widgets.py` | Dark theme and shared pieces |
 | `tab_*.py` | The five tabs |
 | `mainwindow.py` | Window, profile management, connect flow |
-| `tablet.py`, `tabletdialog.py`, `tabletaudio.py`, `tabletvideo.py`, `tabletmic.py`, `tabletcamera.py`, `tablettls.py`, `web/` | Second screen: virtual screen, web server, sound, fast picture, microphone, camera, HTTPS, page |
+| `tablet.py`, `tabletdialog.py`, `tabletaudio.py`, `tabletvideo.py`, `h264helper.py`, `tabletmic.py`, `tabletcamera.py`, `tabletcable.py`, `tablettls.py`, `web/` | Second screen: virtual screen, web server, sound, fast picture, microphone, camera, USB cable, HTTPS, page |
 | `qr.py` | Small QR encoder for the tablet address |
 
 ## Licence

@@ -54,6 +54,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,8 +63,8 @@ from urllib.parse import parse_qs, urlsplit
 from PyQt6.QtCore import (QObject, QProcess, QProcessEnvironment, QTimer,
                           pyqtSignal)
 
-from . import (tabletaudio, tabletcamera, tabletmic, tablettls, tabletuse,
-               tabletvideo, uinput)
+from . import (tabletaudio, tabletcable, tabletcamera, tabletmic, tablettls,
+               tabletuse, tabletvideo, uinput)
 from .i18n import gettext as _
 from .store import config_dir
 
@@ -80,6 +81,8 @@ IP_TRIES, IP_WAIT = 5, 60.0
 KEY_ROUNDS = 20000
 NONCE_LIFE, TICKET_LIFE = 60.0, 60.0
 MAX_CONNECTIONS = 64
+#: Close code for a page whose place another one took (tablet.js knows it).
+TAKEN = 4001
 
 #: Where the screen goes, as data so the labels can be translated on use.
 POSITIONS = [("right", "Right of the screens"), ("left", "Left of the screens"),
@@ -132,6 +135,8 @@ class Settings:
     camera: str = "off"
     #: The ScreenCast portal's restore token, so it asks only once.
     video_token: str = ""
+    #: The USB cable worked before: open the way whenever it is plugged in.
+    cable: bool = False
     code: str = ""
     #: The last tablet seen, in CSS pixels, so the next start can match it.
     tablet_width: int = 0
@@ -488,10 +493,20 @@ class _Bridge:
         with self.lock:
             self.client.sendall(_frame(opcode, payload))
 
-    def close(self) -> None:
+    def close(self, why: int = 0) -> None:
+        """*why*: a WebSocket close code for the page, told if that needs no
+        waiting."""
         if self.closed.is_set():
             return
         self.closed.set()
+        if why and self.lock.acquire(timeout=0.05):
+            try:
+                self.client.send(_frame(0x8, struct.pack("!H", why)),
+                                 socket.MSG_DONTWAIT)
+            except OSError:
+                pass
+            finally:
+                self.lock.release()
         for sock in (self.client, self.vnc):
             if sock is None:
                 continue
@@ -738,8 +753,7 @@ class _Handler(_Deadline):
         self.close_connection = True
         self.connection.settimeout(None)
         if self.connection.family != socket.AF_UNIX:      # not behind TLS
-            self.connection.setsockopt(socket.IPPROTO_TCP,
-                                       socket.TCP_NODELAY, 1)
+            tablettls.keep_short(self.connection)
 
     def _input(self, query: dict) -> None:
         owner = self.server.owner
@@ -758,8 +772,10 @@ class _Handler(_Deadline):
             owner.input_closed(bridge)
 
     def _video(self, query: dict) -> None:
-        """The screen as JPEGs, one binary message each, newest only: a
-        tablet that cannot keep up gets fewer frames, not older ones."""
+        """The screen, one picture in each binary message: a JPEG, or, for a
+        page that said ``c=h264``, a byte (2 for a key picture, else 1) and
+        an H.264 access unit.  The page answers every one with "a"; a tablet
+        that cannot keep up gets fewer pictures, not older ones."""
         owner = self.server.owner
         epoch = self._may_upgrade(query, "video")
         if not epoch:
@@ -769,30 +785,33 @@ class _Handler(_Deadline):
             return
         self._upgrade()
         bridge = _Bridge(self.connection, self.rfile)
-        frames = owner.video_opened(bridge, epoch)
-        if frames is None:                  # shut out while it connected
+        viewer = owner.video_opened(bridge, epoch, query.get("c") == ["h264"])
+        if viewer is None:                  # shut out while it connected
             bridge.close()
             return
         # The page says "pause" while it is hidden (the tablet's screen off,
         # another app in front): nothing is sent then, which spares its
         # battery, and "resume" brings the newest picture at once.
-        paused = threading.Event()
 
         def told(message: bytes) -> None:
-            if message == b"pause":
-                paused.set()
-            elif message == b"resume":
-                paused.clear()
-                frames.put(owner.last_frame)
+            if message == b"a":
+                viewer.arrived()
+            elif message == b"pause":
+                viewer.pause()
+            elif message in (b"resume", b"key"):
+                viewer.start(owner.last_frame)
+            elif message == b"jpeg":        # it could not decode H.264
+                owner.want_jpeg(viewer)
 
         bridge.on_message = told
         owner.bridge_opened(bridge, self.client_address[0])
         threading.Thread(target=bridge.run, daemon=True).start()
         try:
             while not bridge.closed.is_set():
-                frame = frames.take(0.5)
-                if frame and not paused.is_set():
-                    bridge.send(0x2, frame)
+                picture = viewer.take(0.5)
+                if picture:
+                    bridge.send(0x2, picture)
+                    viewer.sent(picture, bridge.closed)
         except OSError:
             pass
         finally:
@@ -903,25 +922,207 @@ def _tell(bridge: _Bridge | None, wanted: bool) -> None:
         pass
 
 
-class _Latest:
-    """The newest frame for one listener; older ones are dropped."""
+class Pace:
+    """How fast one tablet takes pictures, judged by its answers to them.
 
-    def __init__(self, first: bytes = b"") -> None:
-        self._frame = first
+    Pictures wait in the Wi-Fi when more is sent than it carries, and the
+    tablet then shows the past.  So nothing more is sent while the oldest
+    unanswered picture is late, and when that keeps happening pictures are
+    made smaller; when the line has room for it, better."""
+
+    #: kbit/s; an encoder reckons with 30 pictures a second
+    LEAST, MOST = 2000, 40000
+    #: Seconds a picture may take longer than usual before the next waits,
+    #: and what counts as a line that is full, and as one that is not.
+    SLACK, FULL, ROOM = 0.10, 0.07, 0.03
+    #: Every change costs a key picture, so not too often (seconds).
+    LOWER_AFTER, RAISE_AFTER = 1.0, 4.0
+    #: How long the rate at which the line was full is remembered.
+    REMEMBER = 60.0
+
+    def __init__(self, kbits: int = tabletvideo.START_KBITS,
+                 clock=time.monotonic) -> None:
+        self.kbits = kbits
+        self._clock = clock
+        #: when each was sent, and its size; a page may never answer
+        self._waiting: deque[tuple[float, int]] = deque(maxlen=600)
+        self._answers: deque[tuple[float, int, float]] = deque(maxlen=300)
+        self._usual: float | None = None                    # seconds
+        self._judged = clock()
+        self._limit, self._limit_until = 0, 0.0
+        self._changed = threading.Condition()
+
+    def sent(self, size: int) -> None:
+        with self._changed:
+            self._waiting.append((self._clock(), size))
+
+    def arrived(self) -> int:
+        """The oldest unanswered picture was answered.  Returns the bitrate
+        to use from now on, or 0 to leave it."""
+        with self._changed:
+            if not self._waiting:
+                return 0
+            now = self._clock()
+            sent, size = self._waiting.popleft()
+            took = now - sent
+            # The shortest seen, creeping up so a slower Wi-Fi is learnt.
+            self._usual = (took if self._usual is None
+                           else min(took, self._usual + 0.0005))
+            self._answers.append((now, size, took))
+            self._changed.notify_all()
+            return self._judge(now)
+
+    def _line(self, now: float) -> float:
+        """What the line carries in kbit/s, from how much longer large
+        pictures take than small ones; infinite when that does not show."""
+        seen = sorted((size, took) for at, size, took in self._answers
+                      if now - at < 10)
+        part = len(seen) // 4
+        if part < 2:
+            return math.inf
+
+        def middle(items: list, which: int) -> float:
+            return sorted(item[which] for item in items)[len(items) // 2]
+
+        small, large = seen[:part], seen[-part:]
+        bits = (middle(large, 0) - middle(small, 0)) * 8 / 1000
+        longer = middle(large, 1) - middle(small, 1)
+        if bits < 80 or longer <= 0.001:        # too alike to tell
+            return math.inf
+        return bits / longer
+
+    def _judge(self, now: float) -> int:
+        since = now - self._judged
+        if since < self.LOWER_AFTER:
+            return 0
+        recent = [(size, took) for at, size, took in self._answers
+                  if now - at < 1.0]
+        count = len(recent)
+        if count < 5:
+            return 0
+        late = sorted(took for _, took in recent)[count // 2] - self._usual
+        carried = sum(size for size, _ in recent) * 8 / 1000        # kbit/s
+        kbits = self.kbits
+        if late > self.FULL:
+            kbits = int(min(kbits * 0.85, max(carried * 0.8, kbits * 0.4)))
+            self._limit = max(kbits, self.LEAST)
+            self._limit_until = now + self.REMEMBER
+        elif (since > self.RAISE_AFTER and late < self.ROOM
+                and carried / count > kbits / 30 * 0.55):
+            # Pictures are as large as the bitrate allows, so more would
+            # show: as much as fits the line with something to spare.
+            kbits = int(min(kbits * 1.4, self._line(now) * 0.7 * 30 / count))
+            if now < self._limit_until:
+                kbits = min(kbits, self._limit)
+            if kbits < self.kbits:
+                return 0
+        kbits = max(self.LEAST, min(self.MOST, kbits))
+        if abs(kbits - self.kbits) < self.kbits * 0.08:
+            return 0
+        self.kbits, self._judged = kbits, now
+        return kbits
+
+    def wait(self, closed: threading.Event) -> None:
+        """Until the line has room for another picture."""
+        with self._changed:
+            limit = self._clock() + 2.0         # an answer got lost: go on
+            while self._waiting and self._usual is not None:
+                now = self._clock()
+                if (now - self._waiting[0][0] < self._usual + self.SLACK
+                        or now > limit or closed.is_set()):
+                    return
+                self._changed.wait(0.05)
+
+
+class _Viewer:
+    """One page showing the fast picture, and what waits to be sent to it:
+    the newest JPEG, older ones being dropped, or H.264 pictures, of which
+    none may be left out after a key picture (*source* makes the next one
+    only when asked)."""
+
+    def __init__(self, source: "tabletvideo.Capture | None" = None,
+                 h264: bool = False, kbits: int = tabletvideo.START_KBITS
+                 ) -> None:
+        self.source = source
+        self.h264 = h264                        # the page can decode it
+        self.pace = Pace(kbits)
+        self._jpeg = b""
+        self._units: deque[bytes] = deque()
+        self._need_key = True
+        self._paused = False
         self._ready = threading.Condition()
 
+    # ------------------------------------------------ from the capture
     def put(self, frame: bytes) -> None:
+        """A JPEG."""
         with self._ready:
-            self._frame = frame
+            self._units.clear()
+            self._need_key = True
+            self._jpeg = frame
             self._ready.notify()
 
-    def take(self, timeout: float) -> bytes:
+    def put_unit(self, key: bool, unit: bytes) -> None:
+        """An H.264 picture."""
         with self._ready:
-            if not self._frame:
-                self._ready.wait(timeout)
-            frame, self._frame = self._frame, b""
-            return frame
+            if self._paused or not self.h264:
+                return
+            if key or not self._need_key:
+                self._need_key = False
+                self._jpeg = b""
+                self._units.append((b"\2" if key else b"\1") + unit)
+                self._ready.notify()
+                return
+        self._ask_key()                 # left over from an earlier page
 
+    # ----------------------------------------------------- for the page
+    def _ask_key(self) -> None:
+        if self.source is not None and self.source.codec == "h264":
+            self.source.key()
+            self.source.more()
+
+    def start(self, last: bytes = b"") -> None:
+        """From a picture that stands on its own; *last* is the last JPEG."""
+        with self._ready:
+            self._paused = False
+            self._units.clear()
+            self._need_key = True
+            self._jpeg = last
+            self._ready.notify()
+        if self.h264:
+            self._ask_key()
+
+    def pause(self) -> None:
+        with self._ready:
+            self._paused = True
+            self._units.clear()
+            self._need_key = True
+
+    def take(self, timeout: float) -> bytes:
+        """The next message, or b"" when there is none yet."""
+        with self._ready:
+            if self._paused or not (self._units or self._jpeg):
+                self._ready.wait(timeout)
+            if self._paused:
+                return b""
+            if self._units:
+                picture = self._units.popleft()
+            else:
+                picture, self._jpeg = self._jpeg, b""
+            if picture:
+                self.pace.sent(len(picture))
+            return picture
+
+    def sent(self, picture: bytes, closed: threading.Event) -> None:
+        """*picture* is on its way; returns when the next one may follow."""
+        self.pace.wait(closed)
+        if picture[:1] in (b"\1", b"\2") and self.source is not None:
+            self.source.more()
+
+    def arrived(self) -> None:
+        kbits = self.pace.arrived()
+        if (kbits and self.source is not None
+                and self.source.codec == "h264"):
+            self.source.bitrate(kbits)
 
 _HOST_CHARS = set(string.ascii_letters + string.digits + ".-:[]")
 
@@ -995,7 +1196,7 @@ class _WebServer(ThreadingHTTPServer):
             if not tablettls.is_tls(request):
                 _Redirect(request, client_address, self)
                 return
-            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            tablettls.keep_short(request)
             inner = tablettls.unwrap(request, self.tls, self._slots.release)
         except (OSError, ValueError):
             return                          # a failed handshake: nothing to say
@@ -1067,12 +1268,15 @@ class TabletScreen(QObject):
         self._tell_lock = threading.Lock()
         self._tls_context: ssl.SSLContext | None = None
         self._tls_tried = False
-        self._video: tuple[_Bridge, _Latest] | None = None
+        self._video: tuple[_Bridge, _Viewer] | None = None
         self._video_ready = False
+        self._video_kbits = tabletvideo.START_KBITS
         self._last_frame = b""
         #: Moves on with Stop and New Code; tickets carry the one they were
         #: given in, so a connection racing either is turned away.
         self._epoch = 1
+        self.cable = tabletcable.Cable(self)
+        self.cable.changed.connect(self._cable_changed)
         self._layout_tries = 0
         self._layout_timer = QTimer(self)
         self._layout_timer.setInterval(250)
@@ -1134,8 +1338,11 @@ class TabletScreen(QObject):
         s = self.settings
         self._start_monitor(geometry(s.size, s.tablet_width, s.tablet_height,
                                      s.tablet_ratio))
+        if s.cable:
+            self.cable.keep(s.port)
 
     def stop(self) -> None:
+        self.cable.stop()
         server, self._server = self._server, None
         if server is not None:
             threading.Thread(target=server.shutdown, daemon=True).start()
@@ -1178,6 +1385,18 @@ class TabletScreen(QObject):
         if self.running:
             self.vnc_password = vnc_password()
             self._restart_monitor()
+
+    # ------------------------------------------------------------- cable
+    def connect_cable(self) -> None:
+        """Lets an Android tablet on USB reach the page through the cable,
+        and opens it there."""
+        if self.running:
+            self.cable.open(self.settings.port, self.url("localhost"))
+
+    def _cable_changed(self, state: str, _detail: str) -> None:
+        if state == "ready" and not self.settings.cable:
+            self.settings.cable = True
+            save_settings(self.settings)
 
     # ------------------------------------------------------------- input
     @property
@@ -1283,7 +1502,8 @@ class TabletScreen(QObject):
         if self.settings.picture != "fast" or not tabletvideo.available():
             return
         if self._capture is None:
-            self._capture = tabletvideo.Capture(self._video_out, self)
+            self._capture = tabletvideo.Capture(self._video_out, self,
+                                                self._unit_out)
             self._capture.ready.connect(self._video_started)
             self._capture.failed.connect(self._video_failed)
             self._capture.token.connect(self._video_token)
@@ -1341,21 +1561,40 @@ class TabletScreen(QObject):
             self.settings.video_token = token
             save_settings(self.settings)
 
-    def video_opened(self, bridge: _Bridge, epoch: int) -> _Latest | None:
-        """The slot the new listener's frames go into, or None when its
-        ticket is from before a Stop or New Code."""
-        frames = _Latest(self._last_frame)
+    def video_opened(self, bridge: _Bridge, epoch: int,
+                     h264: bool = False) -> _Viewer | None:
+        """The new page's viewer, or None when its ticket is from before a
+        Stop or New Code.  *h264*: the page can decode that."""
+        source = self._capture
         with self._lock:
             if epoch != self._epoch or not self._video_ready:
                 return None
-            old, self._video = self._video, (bridge, frames)
+            old = self._video
+            # The line is most likely still what it was for the last page.
+            kbits = (old[1].pace.kbits if old is not None
+                     else self._video_kbits)
+            viewer = _Viewer(source, h264, kbits)
+            self._video = (bridge, viewer)
         if old is not None:
-            old[0].close()
-        return frames
+            old[0].close(TAKEN)
+        if source is not None and source.codec == "h264":
+            if h264:
+                source.bitrate(kbits)
+            else:
+                source.jpeg_wanted.emit()
+        viewer.start(self._last_frame)
+        return viewer
+
+    def want_jpeg(self, viewer: _Viewer) -> None:
+        """The page could not decode H.264 after all."""
+        if viewer.h264 and self._capture is not None:
+            viewer.h264 = False
+            self._capture.jpeg_wanted.emit()
 
     def video_closed(self, bridge: _Bridge) -> None:
         with self._lock:
             if self._video is not None and self._video[0] is bridge:
+                self._video_kbits = self._video[1].pace.kbits
                 self._video = None
 
     def _video_out(self, frame: bytes) -> None:
@@ -1364,6 +1603,12 @@ class TabletScreen(QObject):
         video = self._video
         if video is not None:
             video[1].put(frame)
+
+    def _unit_out(self, key: bool, unit: bytes) -> None:
+        """From the capture's reader thread."""
+        video = self._video
+        if video is not None:
+            video[1].put_unit(key, unit)
 
     # ------------------------------------------------------------- sound
     @property
@@ -1713,7 +1958,7 @@ class TabletScreen(QObject):
         with self._lock:
             old, self._bridges = self._bridges, [bridge]
         for item in old:                # one tablet at a time: newest wins
-            item.close()
+            item.close(TAKEN)
         self._client.emit(address)
 
     def bridge_closed(self, bridge: _Bridge) -> None:

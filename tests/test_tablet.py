@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 import urllib.request
@@ -20,7 +21,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from urdp import qr, tablet                              # noqa: E402
+from urdp import qr, tablet, tabletcable, tabletvideo    # noqa: E402
+
+
+#: One application for all tests here: when it goes, so do all Qt objects,
+#: and one that a test made for itself could go in the middle of the next.
+_QT: list = []
+
+
+def setUpModule():
+    from PyQt6.QtCore import QCoreApplication
+    _QT.append(QCoreApplication.instance() or QCoreApplication([]))
+
+
+def tearDownModule():
+    _QT.clear()
 
 
 class GeometryTest(unittest.TestCase):
@@ -184,6 +199,8 @@ class _Owner:
     video_opened = tablet.TabletScreen.video_opened
     video_closed = tablet.TabletScreen.video_closed
     _video_out = tablet.TabletScreen._video_out
+    _unit_out = tablet.TabletScreen._unit_out
+    want_jpeg = tablet.TabletScreen.want_jpeg
     mic_opened = tablet.TabletScreen.mic_opened
     mic_closed = tablet.TabletScreen.mic_closed
     mic_in = tablet.TabletScreen.mic_in
@@ -224,6 +241,8 @@ class _Owner:
         self._tell_lock = threading.Lock()
         self.camera_facing = "user"
         self._video_ready = True
+        self._video_kbits = tabletvideo.START_KBITS
+        self._capture = None
         self._last_frame = b""
         self._epoch = 1
         self.messages = []
@@ -512,6 +531,57 @@ class ServerTest(unittest.TestCase):
         sock.sendall(bytes([0x88, 0x80]) + b"\0\0\0\0")
         sock.close()
 
+    def _until(self, true):
+        limit = time.monotonic() + 5
+        while not true():
+            self.assertLess(time.monotonic(), limit, "it never happened")
+            time.sleep(0.01)
+
+    def test_video_as_h264(self):
+        source = self.owner._capture = _Source()
+        sock, _, head = self._handshake(self._ticket() + "&c=h264", "/video")
+        self.assertIn(" 101 ", head.splitlines()[0])
+        self._until(lambda: source.asked[-2:] == ["key", "more"])
+        self.owner._unit_out(True, b"unit")
+        self.assertEqual(self._frame(sock), (0x82, b"\2unit"))
+        self._until(lambda: source.asked.count("more") == 2)    # the next
+        self._say(sock, b"a")
+        self.owner._unit_out(False, b"more")
+        self.assertEqual(self._frame(sock), (0x82, b"\1more"))
+        source.jpeg_wanted.emit.assert_not_called()
+        self._say(sock, b"jpeg")                  # it cannot decode them
+        self._until(lambda: source.jpeg_wanted.emit.called)
+        self.owner._unit_out(True, b"on its way")               # left out
+        self.owner._video_out(b"\xff\xd8")
+        self.assertEqual(self._frame(sock), (0x82, b"\xff\xd8"))
+        sock.close()
+
+    def test_the_older_page_is_told_that_another_took_its_place(self):
+        self.owner._video_out(b"\xff\xd8")
+        first, _, _ = self._handshake(self._ticket(), "/video")
+        self.assertEqual(self._frame(first)[0], 0x82)
+        second, _, _ = self._handshake(self._ticket(), "/video")
+        self.assertEqual(self._frame(first),
+                         (0x88, struct.pack("!H", tablet.TAKEN)))
+        self.assertEqual(self._frame(second)[0], 0x82)
+        first.close()
+        second.close()
+
+    def test_a_page_without_h264_gets_jpegs(self):
+        source = self.owner._capture = _Source()
+        sock, _, _ = self._handshake(self._ticket(), "/video")
+        self._until(lambda: source.jpeg_wanted.emit.called)
+        self.assertNotIn("more", source.asked)
+        sock.close()
+
+    def test_the_line_is_remembered_for_the_next_page(self):
+        source = self.owner._capture = _Source()
+        self.owner._video_kbits = 7000
+        sock, _, _ = self._handshake(self._ticket() + "&c=h264", "/video")
+        self._until(lambda: "more" in source.asked)
+        self.assertEqual(source.asked[0], 7000)
+        sock.close()
+
     def test_mic_and_camera_are_told_when_to_record(self):
         for path, use in (("/mic", self.owner._mic_use),
                           ("/camera", self.owner._camera_use)):
@@ -655,11 +725,12 @@ class VideoTest(unittest.TestCase):
             self.assertEqual(reader.buffer, b"")
 
     def test_newest_frame_only(self):
-        latest = tablet._Latest(b"a")
-        latest.put(b"b")
-        latest.put(b"c")
-        self.assertEqual(latest.take(0), b"c")
-        self.assertEqual(latest.take(0.01), b"")
+        viewer = tablet._Viewer()
+        viewer.start(b"a")
+        viewer.put(b"b")
+        viewer.put(b"c")
+        self.assertEqual(viewer.take(0), b"c")
+        self.assertEqual(viewer.take(0.01), b"")
 
     def test_gpu_pipeline_comes_first(self):
         from urdp import tabletvideo
@@ -675,6 +746,441 @@ class VideoTest(unittest.TestCase):
         with unittest.mock.patch.object(tabletvideo, "_has_element",
                                         side_effect=lambda e: e != "vajpegenc"):
             self.assertEqual(len(tabletvideo.pipelines(7, 42)), 1)
+
+
+class PaceTest(unittest.TestCase):
+    """Pictures of *size* bytes over a line that carries *line* kbit/s."""
+
+    def run_line(self, pace, line, seconds, fps=24, share=0.8, base=0.02):
+        """Each picture fills *share* of what the bitrate allows; the page
+        answers when it arrived.  Returns the longest any picture took."""
+        free = self.now
+        end, worst, answers = self.now + seconds, 0.0, []
+        while self.now < end:
+            size = int(pace.kbits * 1000 / 30 / 8 * share)
+            self.count += 1
+            if self.count % 4 == 0:             # they are never all alike
+                size //= 3
+            pace.sent(size)
+            free = max(free, self.now) + size * 8 / (line * 1000)
+            answers.append(free + base)
+            worst = max(worst, free + base - self.now)
+            step = self.now + 1 / fps
+            # The next one waits while the oldest is late, like wait() does.
+            while True:
+                while answers and answers[0] <= max(self.now, step):
+                    self.now = max(self.now, answers.pop(0))
+                    pace.arrived()
+                if (not answers or step - (answers[0] - base) < pace.SLACK):
+                    break
+                step = answers[0]
+            self.now = max(self.now, step)
+        for at in answers:
+            self.now = max(self.now, at)
+            pace.arrived()
+        return worst
+
+    def setUp(self):
+        self.now, self.count = 100.0, 0
+        self.pace = tablet.Pace(15000, clock=lambda: self.now)
+
+    def test_a_fast_line_gets_better_pictures(self):
+        self.run_line(self.pace, 300000, 40)
+        self.assertEqual(self.pace.kbits, tablet.Pace.MOST)
+
+    def test_a_slow_line_gets_smaller_ones_soon(self):
+        self.run_line(self.pace, 5000, 6)
+        self.assertLess(self.pace.kbits, 6500)
+        self.assertLess(self.run_line(self.pace, 5000, 20), 0.25)
+        self.assertGreaterEqual(self.pace.kbits, tablet.Pace.LEAST)
+
+    def test_it_settles_below_what_the_line_carries(self):
+        seen = set()
+        for _ in range(30):
+            self.run_line(self.pace, 20000, 2)
+            seen.add(self.pace.kbits)
+        self.assertLess(max(seen), 26000)
+        self.assertLessEqual(len(seen), 3)
+
+    def test_small_pictures_leave_the_bitrate_alone(self):
+        self.run_line(self.pace, 300000, 30, share=0.1)
+        self.assertEqual(self.pace.kbits, 15000)
+
+    def test_an_answer_too_many_is_ignored(self):
+        self.assertEqual(self.pace.arrived(), 0)
+
+    def test_the_next_picture_waits_for_a_late_one_but_not_for_ever(self):
+        pace = tablet.Pace()
+        open_ = threading.Event()
+        pace.wait(open_)                        # nothing sent yet
+        pace.sent(1000)
+        pace.arrived()
+        pace.sent(1000)
+        begun = time.monotonic()
+        threading.Timer(0.4, pace.arrived).start()
+        time.sleep(0.15)
+        pace.wait(open_)
+        self.assertLess(0.3, time.monotonic() - begun)
+        pace.sent(1000)                         # never answered
+        time.sleep(0.15)
+        with unittest.mock.patch.object(tablet.Pace, "SLACK", 0.01):
+            begun = time.monotonic()
+            pace.wait(open_)
+        self.assertLess(time.monotonic() - begun, 3)
+
+
+class _Source:
+    """Stands in for Capture while it makes H.264."""
+
+    def __init__(self, codec="h264"):
+        self.codec = codec
+        self.asked = []
+        self.jpeg_wanted = unittest.mock.Mock()
+
+    def more(self):
+        self.asked.append("more")
+
+    def key(self):
+        self.asked.append("key")
+
+    def bitrate(self, kbits):
+        self.asked.append(kbits)
+
+
+class ViewerTest(unittest.TestCase):
+    def test_h264_starts_with_a_key_picture_and_leaves_none_out(self):
+        source = _Source()
+        viewer = tablet._Viewer(source, True)
+        viewer.start()
+        self.assertEqual(source.asked, ["key", "more"])
+        viewer.put_unit(False, b"for the page before")
+        self.assertEqual(viewer.take(0), b"")
+        self.assertEqual(source.asked, ["key", "more"] * 2)     # asks again
+        viewer.put_unit(True, b"K")
+        viewer.put_unit(False, b"a")
+        viewer.put_unit(False, b"b")
+        self.assertEqual([viewer.take(0) for _ in range(4)],
+                         [b"\2K", b"\1a", b"\1b", b""])
+
+    def test_pause_and_start_again(self):
+        source = _Source()
+        viewer = tablet._Viewer(source, True)
+        viewer.put_unit(True, b"K")
+        viewer.pause()
+        self.assertEqual(viewer.take(0), b"")
+        viewer.put_unit(True, b"while hidden")
+        self.assertEqual(viewer.take(0), b"")
+        self.assertEqual(source.asked, [])
+        viewer.start()
+        self.assertEqual(source.asked, ["key", "more"])
+        viewer.put_unit(True, b"new")
+        self.assertEqual(viewer.take(0), b"\2new")
+
+    def test_jpegs_take_over_and_only_the_newest_waits(self):
+        viewer = tablet._Viewer(_Source(), True)
+        viewer.put_unit(True, b"K")
+        viewer.put(b"\xff\xd8old")
+        viewer.put(b"\xff\xd8new")
+        self.assertEqual(viewer.take(0), b"\xff\xd8new")
+        self.assertEqual(viewer.take(0), b"")
+
+    def test_the_next_h264_picture_is_asked_for_when_one_is_sent(self):
+        source = _Source()
+        viewer = tablet._Viewer(source, True)
+        viewer.sent(b"\2K", threading.Event())
+        viewer.sent(b"\xff\xd8jpeg", threading.Event())
+        self.assertEqual(source.asked, ["more"])
+
+
+class H264Test(unittest.TestCase):
+    def test_units_are_split_across_reads(self):
+        reader = tabletvideo.UnitReader()
+        data = (struct.pack(">IB", 3, 1) + b"abc"
+                + struct.pack(">IB", 2, 0) + b"de")
+        units = []
+        for at in range(len(data)):
+            units += reader.feed(data[at:at + 1])
+        self.assertEqual(units, [(True, b"abc"), (False, b"de")])
+        with self.assertRaises(ValueError):
+            reader.feed(b"\0\0\0\0\0")
+
+    def test_h264_is_tried_first_and_given_up_when_it_fails(self):
+        with unittest.mock.patch.object(tabletvideo, "_has_element",
+                                        return_value=True):
+            capture = tabletvideo.Capture(print, None, print)
+            self.assertEqual([w[0] for w in capture._ways(3)],
+                             ["h264", "jpeg0", "jpeg1"])
+            capture._failed.add("h264")
+            self.assertEqual([w[0] for w in capture._ways(3)],
+                             ["jpeg0", "jpeg1"])
+            only_jpeg = tabletvideo.Capture(print)
+            self.assertEqual(only_jpeg._ways(3)[0][0], "jpeg0")
+
+    def test_helper_makes_pictures_on_request(self):
+        """The real encoder, where this computer has one."""
+        if not tabletvideo.can_h264():
+            self.skipTest("no VA-API H.264 encoder")
+        source = ("videotestsrc is-live=true pattern=ball ! video/x-raw,"
+                  "width=640,height=480,framerate=30/1")
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(tabletvideo.HELPER), source, "4000"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        reader, units = tabletvideo.UnitReader(), []
+
+        def ask(letter, number=0):
+            process.stdin.write(struct.pack(">cI", letter, number))
+            process.stdin.flush()
+
+        def wait_for(count):
+            while len(units) < count:
+                data = os.read(process.stdout.fileno(), 65536)
+                if not data:
+                    status = process.wait(5)
+                    if status == 3:
+                        self.skipTest("the encoder does not work here")
+                    self.fail(f"the helper ended with {status}")
+                units.extend(reader.feed(data))
+
+        try:
+            wait_for(1)                         # the first comes unasked
+            self.assertTrue(units[0][0])
+            ask(b"n")
+            wait_for(2)
+            self.assertFalse(units[1][0])
+            ask(b"k")
+            ask(b"n")
+            wait_for(3)
+            self.assertTrue(units[2][0])
+            ask(b"b", 2000)
+            ask(b"n")
+            wait_for(4)
+            self.assertTrue(units[3][1].startswith(b"\0\0"))
+        finally:
+            process.stdin.close()               # which also ends it
+            self.assertEqual(process.wait(5), 0)
+
+    def test_quantizer_and_key_pictures(self):
+        from urdp import h264helper
+        self.assertEqual(h264helper.quantizer(30000), 20)
+        self.assertEqual(h264helper.quantizer(12000), 25)
+        self.assertLessEqual(h264helper.quantizer(300), 40)
+        self.assertTrue(h264helper.is_key(b"\0\0\0\1\x67x\0\0\1\x65yy"))
+        self.assertFalse(h264helper.is_key(b"\0\0\0\1\x41yyyy"))
+
+
+#: Stands in for adb: answers from files next to it and notes what it is
+#: asked, with what came on stdin.
+_FAKE_ADB = """#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/asked"
+case "$*" in
+*devices*) cat "$here/devices" ;;
+*characteristics*) case "$*" in *PHONE*) echo phone ;; *) echo tablet,nosdcard ;; esac ;;
+*device_name*) printf 'My <b>Tab</b>\\033[1m\\n' ;;
+*"reverse tcp"*) if [ -e "$here/taken" ]; then
+    echo "adb: error: cannot bind listener: Address already in use" >&2; exit 1; fi ;;
+*shell) cat >> "$here/script" ;;
+esac
+"""
+
+
+class CableTest(unittest.TestCase):
+    PAGE = "https://localhost:1701/#k=goodcode22"
+
+    def setUp(self):
+        from PyQt6.QtCore import QCoreApplication
+        self.app = QCoreApplication.instance() or QCoreApplication([])
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.here = Path(self.tmp.name)
+        (self.here / "adb").write_text(_FAKE_ADB)
+        (self.here / "adb").chmod(0o755)
+        self.devices("TAB1 device usb:2-1 product:x model:Some_Tab device:x")
+        env = unittest.mock.patch.dict(os.environ, {
+            "PATH": f"{self.here}:{os.environ['PATH']}"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.usb = {"2-1:5"}
+        plugged = unittest.mock.patch.object(
+            tabletcable, "plugged", lambda: frozenset(self.usb))
+        plugged.start()
+        self.addCleanup(plugged.stop)
+        self.cable = tabletcable.Cable()
+        self.addCleanup(self.cable.stop)
+        self.states = []
+        self.cable.changed.connect(lambda *a: self.states.append(a))
+
+    def devices(self, *lines):
+        (self.here / "devices").write_text(
+            "List of devices attached\n" + "\n".join(lines) + "\n\n")
+
+    def text(self, name):
+        path = self.here / name
+        return path.read_text() if path.exists() else ""
+
+    def until(self, true, seconds=5):
+        limit = time.monotonic() + seconds
+        while not true():
+            self.app.processEvents()
+            self.assertLess(time.monotonic(), limit, self.states)
+            time.sleep(0.01)
+
+    def state(self):
+        return self.states[-1][0] if self.states else None
+
+    def test_only_devices_on_usb_count(self):
+        found = tabletcable.parse_devices(
+            "* daemon started successfully\n"
+            "List of devices attached\n"
+            "TAB1      device usb:2-1 product:p model:Some_Tab device:d\n"
+            "192.0.2.7:5555 device product:tv model:TV device:tv\n"
+            "emulator-5554 device product:e model:E device:e\n"
+            "ZY22 unauthorized usb:1-2 transport_id:4\n"
+            "NOPE no permissions (missing udev rules?); see [http://x/] usb:1-3\n"
+            "bad;serial device usb:1-4 model:x\n")
+        self.assertEqual([(d.serial, d.state, d.model) for d in found], [
+            ("TAB1", "device", "Some Tab"), ("ZY22", "unauthorized", ""),
+            ("NOPE", "no permissions (missing udev rules?); see [http://x/]",
+             "")])
+
+    def test_it_opens_the_way_and_the_page(self):
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "ready")
+        self.assertEqual(self.states[0], ("looking", ""))
+        self.assertEqual(self.states[-1][1], "My <b>Tab</b>[1m")
+        self.assertIn("-s TAB1 reverse tcp:1701 tcp:1701\n", self.text("asked"))
+        self.assertIn(f"-d '{self.PAGE}'", self.text("script"))
+        # Everyone here can read arguments.
+        self.assertNotIn("goodcode22", self.text("asked"))
+        self.cable.stop()
+        self.until(lambda: "reverse --remove tcp:1701" in self.text("asked"))
+        self.assertEqual(self.states[-1], ("", ""))
+
+    def test_only_the_page_reaches_the_tablets_shell(self):
+        self.cable.open(1701, "https://localhost:1701/#k=a'; reboot; '")
+        self.until(lambda: self.state() == "ready")
+        self.assertEqual(self.text("script"), "")
+
+    def test_a_tablet_before_a_phone(self):
+        self.devices("PHONE device usb:1-1 model:P", "TAB2 device usb:2-1 model:T")
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "ready")
+        self.assertIn("-s TAB2 reverse tcp", self.text("asked"))
+        self.assertNotIn("-s PHONE reverse", self.text("asked"))
+
+    def test_it_waits_until_the_tablet_allows_it(self):
+        self.devices("TAB1 unauthorized usb:2-1 transport_id:1")
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "ask")
+        self.assertNotIn("reverse", self.text("asked"))
+        self.devices("TAB1 device usb:2-1 model:Some_Tab")
+        self.until(lambda: self.state() == "ready")
+
+    def test_a_device_that_never_stops_talking(self):
+        (self.here / "adb").write_text("#!/bin/sh\nexec yes\n")
+        begun = time.monotonic()
+        ok, said = tabletcable._adb("devices")
+        self.assertFalse(ok)
+        self.assertEqual(len(said), tabletcable.LIMIT)
+        (self.here / "adb").write_text("#!/bin/sh\nexec sleep 30\n")
+        with unittest.mock.patch.object(tabletcable, "TIMEOUT", 0.2):
+            self.assertFalse(tabletcable._adb("devices")[0])
+        self.assertLess(time.monotonic() - begun, 5)
+
+    def test_why_it_did_not_work(self):
+        self.devices()
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "none")
+        self.devices("TAB1 device usb:2-1 model:Some_Tab")
+        (self.here / "taken").touch()
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "failed")
+        self.assertIn("Address already in use", self.states[-1][1])
+        with unittest.mock.patch.object(tabletcable, "available",
+                                        return_value=False):
+            self.cable.open(1701, self.PAGE)
+        self.assertEqual(self.state(), "missing")
+
+    def test_kept_open_when_plugged_in_again(self):
+        self.usb = set()
+        self.cable._timer.setInterval(20)
+        self.cable.keep(1701)
+        self.app.processEvents()
+        self.assertEqual(self.text("asked"), "")    # adb is not run for nothing
+        self.usb = {"2-1:5"}
+        self.until(lambda: self.state() == "ready")
+        self.assertEqual(self.text("script"), "")   # the page is open already
+        self.usb = set()
+        self.until(lambda: self.state() == "")
+        self.usb = {"2-1:6"}
+        self.until(lambda: self.state() == "ready")
+        self.assertEqual(self.text("asked").count("reverse tcp:"), 2)
+
+    def test_the_page_opens_once_the_tablet_can(self):
+        """Pressed first, then debugging turned on and the cable plugged in."""
+        self.usb, self.cable._again = set(), False
+        self.devices()
+        self.cable._timer.setInterval(20)
+        self.cable.open(1701, self.PAGE)
+        self.until(lambda: self.state() == "none")
+        self.devices("TAB1 unauthorized usb:2-1 transport_id:1")
+        self.usb = {"2-1:7"}
+        self.until(lambda: self.state() == "ask")
+        self.devices("TAB1 device usb:2-1 model:Some_Tab")
+        self.until(lambda: self.state() == "ready")
+        self.assertEqual(self.text("script").count(self.PAGE), 1)
+        self.usb = {"2-1:8"}                        # plugged in again
+        self.until(lambda: self.text("asked").count("reverse tcp:") == 2)
+        self.assertEqual(self.text("script").count(self.PAGE), 1)
+
+    def test_pressed_while_it_is_busy(self):
+        self.cable._timer.setInterval(20)
+        self.cable._busy.acquire()
+        self.cable.open(1701, self.PAGE)
+        self.app.processEvents()
+        self.assertEqual(self.text("asked"), "")
+        self.cable._busy.release()
+        self.until(lambda: self.state() == "ready")
+        self.assertIn(self.PAGE, self.text("script"))
+
+    def test_quiet_until_the_tablet_allows_it_when_kept(self):
+        self.devices("TAB1 unauthorized usb:2-1 transport_id:1")
+        self.cable._timer.setInterval(20)
+        self.cable.keep(1701)
+        self.until(lambda: self.text("asked").count("devices") >= 2)
+        self.assertEqual(self.states, [])
+        self.devices("TAB1 device usb:2-1 model:Some_Tab")
+        self.until(lambda: self.state() == "ready")
+
+    def test_plugged_reads_sysfs(self):
+        root = self.here / "usb"
+        for name, kind in (("2-1:1.0", "06"), ("2-1:1.3", "ff"), ("1-4:1.0", "ff")):
+            folder = root / name
+            folder.mkdir(parents=True)
+            (folder / "bInterfaceClass").write_text(kind + "\n")
+            (folder / "bInterfaceSubClass").write_text(
+                "42\n" if name == "2-1:1.3" else "00\n")
+            (folder / "bInterfaceProtocol").write_text("01\n")
+        (root / "2-1").mkdir()
+        (root / "2-1" / "devnum").write_text("5\n")
+        self.assertEqual(_PLUGGED(root), {"2-1:5"})
+        self.assertEqual(_PLUGGED(root / "nothing"), frozenset())
+
+    def test_the_first_success_is_remembered(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+            screen = tablet.TabletScreen()
+            screen.connect_cable()                      # not sharing: nothing
+            self.assertEqual(screen.cable.state, "")
+            screen._cable_changed("failed", "")
+            self.assertFalse(tablet.load_settings().cable)
+            screen._cable_changed("ready", "x")
+            self.assertTrue(tablet.load_settings().cable)
+
+
+#: The real one; the tests above replace it.
+_PLUGGED = tabletcable.plugged
 
 
 class VideoStateTest(unittest.TestCase):
@@ -815,6 +1321,24 @@ class TlsTest(unittest.TestCase):
                 data = b""
             self.assertEqual(data, b"")                  # dropped
             sock.close()
+
+    def test_little_waits_unsent_on_a_slow_line(self):
+        """Else a slow Wi-Fi shows the screen as it was a second ago."""
+        from urdp import tablettls
+        option = getattr(socket, "TCP_NOTSENT_LOWAT", 25)
+        with socket.create_server(("127.0.0.1", 0)) as server, \
+                socket.create_connection(server.getsockname()) as sock:
+            tablettls.keep_short(sock)
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, option),
+                             tablettls.WAITING)
+            self.assertTrue(sock.getsockopt(socket.IPPROTO_TCP,
+                                            socket.TCP_NODELAY))
+        with unittest.mock.patch.object(tablettls, "keep_short",
+                                        wraps=tablettls.keep_short) as short:
+            with urllib.request.urlopen(f"https://127.0.0.1:{self.port}/",
+                                        context=self.client) as answer:
+                self.assertEqual(answer.status, 200)
+            short.assert_called()
 
     def test_websocket_through_tls_both_ways(self):
         """Large frames out while the page talks: the pump must not stall

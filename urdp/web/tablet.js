@@ -4,7 +4,7 @@ import RFB from './novnc/core/rfb.js';
 import { encodings } from './novnc/core/encodings.js';
 import { clientToElement } from './novnc/core/util/element.js';
 import { hex, hmac, pbkdf2, unseal } from './auth.js';
-import FastView from './fastview.js';
+import FastView, { decodesH264 } from './fastview.js';
 
 // Ask the server to draw the cursor into the picture.  With the cursor
 // pseudo-encodings noVNC draws it itself, but only where the tablet is being
@@ -73,8 +73,18 @@ function schedule(ms) {
   timer = setTimeout(connect, ms);
 }
 
-function retryLater() {
+function retryLater(taken) {
   status(text('reconnecting', 'Reconnecting…'));
+  if (taken) {
+    // Another page of this computer took the screen: the one over the USB
+    // cable, say, while this one came over Wi-Fi.  Nobody looks at this one
+    // then, so it leaves the other alone until somebody does.
+    if (document.hidden) {
+      document.addEventListener('visibilitychange', () => schedule(0), { once: true });
+      return;
+    }
+    failures = Math.max(failures, 4);
+  }
   schedule(Math.min(500 * 2 ** failures++, 5000));
 }
 
@@ -131,7 +141,8 @@ async function connect() {
   const ticket = encodeURIComponent(answer.ticket);
   if (answer.video && fastFailures < 2) {
     // The computer records the screen itself: up to 60 frames a second.
-    rfb = new FastView($('screen'), `${scheme}://${location.host}/video?t=${ticket}`);
+    const codec = await decodesH264() ? '&c=h264' : '';
+    rfb = new FastView($('screen'), `${scheme}://${location.host}/video?t=${ticket}${codec}`);
   } else {
     const url = `${scheme}://${location.host}/ws?t=${ticket}`;
     rfb = new RFB($('screen'), url, {
@@ -159,7 +170,7 @@ async function connect() {
     updateChrome();
   });
   const shown = rfb;
-  rfb.addEventListener('disconnect', () => {
+  rfb.addEventListener('disconnect', (ev) => {
     if (shown instanceof FastView) fastFailures = shown.everConnected ? 0 : fastFailures + 1;
     rfb = null;
     if (inputSock) inputSock.close();
@@ -173,7 +184,7 @@ async function connect() {
     releaseTimer = setTimeout(() => { if (!rfb) { stopMic(); stopCamera(); } }, RELEASE_AFTER);
     document.body.classList.remove('live');
     updateChrome();
-    retryLater();
+    retryLater(ev.taken);
   });
 }
 

@@ -9,8 +9,12 @@ on the GPU when VA-API can, else on the CPU.  The tablet page draws the
 JPEGs itself.  Without GStreamer, or when the user says no, the page keeps
 using VNC.
 
-Only the system's GStreamer tools are used, not its Python bindings, so this
-works from the AppImage too.
+When the GPU can encode H.264, the pictures are sent as that instead, which
+needs a fraction of the line: ``h264helper`` encodes them, one at a time as
+the tablet takes them.  JPEG remains for a tablet that cannot decode H.264.
+
+Only the system's GStreamer tools and libraries are used, not its Python
+bindings, so this works from the AppImage too.
 """
 
 from __future__ import annotations
@@ -18,9 +22,12 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import struct
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
 from PyQt6.QtCore import QMetaType, QObject, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import (QDBusArgument, QDBusConnection, QDBusInterface,
@@ -31,6 +38,9 @@ PORTAL_PATH = "/org/freedesktop/portal/desktop"
 BOUNDARY = b"urdpframe"
 QUALITY = 80
 MAX_FRAME = 32 * 1024 * 1024
+HELPER = Path(__file__).with_name("h264helper.py")
+#: The most an H.264 picture stream starts with, in kbit/s (see tablet.Pace).
+START_KBITS = 15000
 _SOURCE_MONITOR, _CURSOR_EMBEDDED, _PERSIST_ALWAYS = 1, 2, 2
 
 _checked: dict[str, bool] = {}
@@ -51,6 +61,12 @@ def available() -> bool:
     return (bool(shutil.which("gst-launch-1.0"))
             and all(_has_element(e) for e in
                     ("pipewiresrc", "jpegenc", "videoconvert", "multipartmux")))
+
+
+def can_h264() -> bool:
+    """Whether trying the H.264 encoder makes sense here."""
+    return (HELPER.is_file() and _has_element("vapostproc")
+            and (_has_element("vah264enc") or _has_element("vah264lpenc")))
 
 
 def pipelines(fd: int, node: int, quality: int = QUALITY) -> list[list[str]]:
@@ -104,13 +120,40 @@ class FrameReader:
         return frames
 
 
+class UnitReader:
+    """Splits h264helper's output into (key picture?, access unit) pairs."""
+
+    def __init__(self) -> None:
+        self.buffer = b""
+
+    def feed(self, data: bytes) -> list[tuple[bool, bytes]]:
+        self.buffer += data
+        units = []
+        while len(self.buffer) >= 5:
+            size, key = struct.unpack(">IB", self.buffer[:5])
+            if not 0 < size <= MAX_FRAME:
+                raise ValueError("not from h264helper")
+            if len(self.buffer) < 5 + size:
+                break
+            units.append((bool(key), self.buffer[5:5 + size]))
+            self.buffer = self.buffer[5 + size:]
+        return units
+
+
 def _u32(value: int) -> QDBusArgument:
     return QDBusArgument(value, QMetaType.Type.UInt.value)
 
 
 class Capture(QObject):
-    """One screen through the ScreenCast portal, as JPEGs.  Lives in the
-    GUI thread; *on_frame* is called from a reader thread."""
+    """One screen through the ScreenCast portal, as JPEGs or, with *on_unit*
+    and where the GPU can, as H.264.  Lives in the GUI thread; *on_frame*
+    (a JPEG) and *on_unit* (whether it is a key picture, and the access unit)
+    are called from a reader thread.
+
+    JPEGs come by themselves.  H.264 pictures are asked for one by one with
+    ``more()``, since none of them may be left out; ``key()`` makes the next
+    one stand on its own and ``bitrate()`` limits their size.  These three
+    may be called from any thread."""
 
     #: frames are flowing
     ready = pyqtSignal()
@@ -119,11 +162,21 @@ class Capture(QObject):
     #: the portal's restore token, to be kept for the next time
     token = pyqtSignal(str)
     _ended = pyqtSignal(object, int)
+    #: asks for JPEGs from another thread (the tablet cannot decode H.264)
+    jpeg_wanted = pyqtSignal()
 
     def __init__(self, on_frame: Callable[[bytes], None],
-                 parent: QObject | None = None) -> None:
+                 parent: QObject | None = None,
+                 on_unit: Callable[[bool, bytes], None] | None = None) -> None:
         super().__init__(parent)
         self.on_frame = on_frame
+        self.on_unit = on_unit
+        #: what is being made: "h264" or "jpeg"
+        self.codec = "jpeg"
+        self._way = ""
+        self._failed: set[str] = set()
+        self._asking = threading.Lock()
+        self.jpeg_wanted.connect(self.use_jpeg)
         self.bus = QDBusConnection.sessionBus()
         self.portal = QDBusInterface(PORTAL, PORTAL_PATH,
                                      "org.freedesktop.portal.ScreenCast",
@@ -133,7 +186,6 @@ class Capture(QObject):
         self.node = 0
         self._waiting: dict[str, Callable[[int, dict], None]] = {}
         self._process: subprocess.Popen | None = None
-        self._tries: list[list[str]] = []
         self._got_frame = False
         self.running = False
         self._ended.connect(self._on_ended)
@@ -144,6 +196,7 @@ class Capture(QObject):
         self.stop()
         self.output = output
         self.running = True
+        self._failed.clear()
         self._restore = restore_token
         self._request("CreateSession", [], {
             "session_handle_token": "urdp" + secrets.token_hex(6)},
@@ -224,7 +277,6 @@ class Capture(QObject):
         if isinstance(token, str) and token:
             self.token.emit(token)
         self.node = node
-        self._tries = []
         self._launch()
 
     # ---------------------------------------------------------- encoder
@@ -242,28 +294,49 @@ class Capture(QObject):
         if fd < 0:
             self._fail("OpenPipeWireRemote")
             return
-        if not self._tries:
-            self._tries = pipelines(fd, self.node)
-        else:   # a retry: the same pipeline with this new descriptor
-            self._tries = [[f"fd={fd}" if a.startswith("fd=") and i == 1 else a
-                            for i, a in enumerate(t)] for t in self._tries]
-        arguments = self._tries[0]
+        ways = self._ways(fd)
+        if not ways:
+            os.close(fd)
+            self._fail("gst-launch-1.0")
+            return
+        self._way, arguments = ways[0]
+        codec = "h264" if self._way == "h264" else "jpeg"
         self._got_frame = False
+        if codec == "h264":
+            command = [sys.executable, "-I", str(HELPER), *arguments]
+        else:
+            command = ["gst-launch-1.0", "-q", *arguments]
         try:
             process = subprocess.Popen(
-                ["gst-launch-1.0", "-q", *arguments], pass_fds=(fd,),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                command, pass_fds=(fd,), stdout=subprocess.PIPE,
+                stdin=(subprocess.PIPE if codec == "h264"
+                       else subprocess.DEVNULL),
+                stderr=subprocess.DEVNULL)
         except OSError:
             os.close(fd)
             self._fail("gst-launch-1.0")
             return
         os.close(fd)
+        if process.stdin is not None:
+            # A helper that hangs must not hold up whoever asks it.
+            os.set_blocking(process.stdin.fileno(), False)
+        self.codec = codec
         self._process = process
-        threading.Thread(target=self._read, args=(process,),
+        threading.Thread(target=self._read, args=(process, codec),
                          daemon=True).start()
 
-    def _read(self, process: subprocess.Popen) -> None:
-        reader = FrameReader()
+    def _ways(self, fd: int) -> list[tuple[str, list[str]]]:
+        """What to run, with its name, the best first, without those that
+        failed here already."""
+        ways = [(f"jpeg{i}", arguments)
+                for i, arguments in enumerate(pipelines(fd, self.node))]
+        if self.on_unit is not None and can_h264():
+            ways.insert(0, ("h264", [f"pipewiresrc fd={fd} path={self.node}",
+                                     str(START_KBITS)]))
+        return [way for way in ways if way[0] not in self._failed]
+
+    def _read(self, process: subprocess.Popen, codec: str) -> None:
+        reader = UnitReader() if codec == "h264" else FrameReader()
         fd = process.stdout.fileno()
         while True:
             try:
@@ -274,25 +347,64 @@ class Capture(QObject):
                 break
             if process is not self._process:
                 break                         # stopped: drop what is left
-            for frame in reader.feed(data):
+            try:
+                frames = reader.feed(data)
+            except ValueError:
+                process.kill()
+                break
+            for frame in frames:
                 if not self._got_frame:
                     self._got_frame = True
                     self.ready.emit()
                 try:
-                    self.on_frame(frame)
+                    if codec == "h264":
+                        self.on_unit(*frame)
+                    else:
+                        self.on_frame(frame)
                 except Exception:                     # noqa: BLE001
                     pass
         process.stdout.close()
         self._ended.emit(process, process.wait())
 
+    # ------------------------------------------------- asking for H.264
+    def _ask(self, letter: bytes, number: int = 0) -> None:
+        with self._asking:
+            process = self._process
+            if process is None or process.stdin is None:
+                return
+            try:
+                os.write(process.stdin.fileno(),
+                         struct.pack(">cI", letter, number))
+            except (OSError, ValueError):
+                pass                  # it hangs, or ended: _on_ended follows
+
+    def more(self) -> None:
+        self._ask(b"n")
+
+    def key(self) -> None:
+        self._ask(b"k")
+
+    def bitrate(self, kbits: int) -> None:
+        self._ask(b"b", kbits)
+
+    @pyqtSlot()
+    def use_jpeg(self) -> None:
+        """From now on JPEGs, until sharing starts again."""
+        self._failed.add("h264")
+        if self.codec == "h264" and self.running and self._process is not None:
+            self._end_process()
+            self._launch()
+
     def _on_ended(self, process: subprocess.Popen, _status: int) -> None:
         if process is not self._process or not self.running:
             return
-        self._process = None
-        if not self._got_frame and len(self._tries) > 1:
-            self._tries.pop(0)                # the GPU could not; use the CPU
-            self._launch()
-            return
+        self._end_process()
+        if not self._got_frame or self.codec == "h264":
+            # The GPU could not, or its driver gave up: the next way.
+            self._failed.add(self._way)
+            if self._ways(-1):
+                self._launch()
+                return
         self._fail("stream ended")
 
     # ------------------------------------------------------------- stop
@@ -300,15 +412,24 @@ class Capture(QObject):
         self.stop()
         self.failed.emit(reason)
 
-    def stop(self) -> None:
-        self.running = False
-        process, self._process = self._process, None
+    def _end_process(self) -> None:
+        with self._asking:
+            process, self._process = self._process, None
+            if process is not None and process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
         if process is not None:
             process.terminate()
             try:
                 process.wait(2)
             except subprocess.TimeoutExpired:
                 process.kill()
+
+    def stop(self) -> None:
+        self.running = False
+        self._end_process()
         if self.session:
             QDBusInterface(PORTAL, self.session,
                            "org.freedesktop.portal.Session",
