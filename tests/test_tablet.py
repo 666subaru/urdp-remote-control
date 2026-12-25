@@ -1183,6 +1183,35 @@ class CableTest(unittest.TestCase):
 _PLUGGED = tabletcable.plugged
 
 
+class LeftBehindTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("setpriv"), "needs util-linux")
+    def test_the_screen_goes_when_urdp_is_killed(self):
+        code = ("import subprocess, sys, time\n"
+                "from urdp.tablet import ends_with_us\n"
+                "program, arguments = ends_with_us('sleep', ['60'])\n"
+                "child = subprocess.Popen([program, *arguments])\n"
+                "print(child.pid, flush=True)\n"
+                "time.sleep(60)\n")
+        with subprocess.Popen([sys.executable, "-c", code], text=True,
+                              stdout=subprocess.PIPE,
+                              cwd=Path(__file__).parent.parent) as urdp:
+            child = Path("/proc", urdp.stdout.readline().strip())
+            self.addCleanup(lambda: child.exists()
+                            and os.kill(int(child.name), 15))
+            limit = time.monotonic() + 5
+            while (child / "comm").read_text().strip() != "sleep":
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.02)
+            urdp.kill()
+        while child.exists():
+            self.assertLess(time.monotonic(), limit, "it was left behind")
+            time.sleep(0.02)
+
+    def test_without_the_tool_the_command_is_left_as_it_is(self):
+        with unittest.mock.patch.object(shutil, "which", return_value=None):
+            self.assertEqual(tablet.ends_with_us("a", ["b"]), ("a", ["b"]))
+
+
 class VideoStateTest(unittest.TestCase):
     def _screen(self, tmp):
         from PyQt6.QtCore import QCoreApplication

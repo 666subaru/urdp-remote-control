@@ -270,6 +270,15 @@ def layout(outputs: list[dict], name: str, width: int, height: int,
     return {n: (x - low_x, y - low_y) for n, (x, y) in moved.items()}
 
 
+def ends_with_us(program: str, arguments: list[str]) -> tuple[str, list[str]]:
+    """The command, made to end when URDP does, killed or crashed too: a
+    virtual screen left behind stays on the desktop until logout."""
+    guard = shutil.which("setpriv")                     # util-linux
+    if guard is None:
+        return program, arguments
+    return guard, ["--pdeathsig", "TERM", program, *arguments]
+
+
 def _wayland_env() -> dict[str, str]:
     """The environment for KDE's own tools: they are Qt programs and must
     reach KWin, whatever Qt platform URDP itself runs on (xcb, offscreen)."""
@@ -1974,11 +1983,11 @@ class TabletScreen(QObject):
         width, height, _scale = wanted
         self._geometry = wanted
         process = QProcess(self)
-        process.setProgram(shutil.which(TOOL) or TOOL)
-        process.setArguments(["--name", OUTPUT,
-                              "--resolution", f"{width}x{height}",
-                              "--password", self.vnc_password,
-                              "--port", str(self.vnc_port)])
+        program, arguments = ends_with_us(shutil.which(TOOL) or TOOL, [
+            "--name", OUTPUT, "--resolution", f"{width}x{height}",
+            "--password", self.vnc_password, "--port", str(self.vnc_port)])
+        process.setProgram(program)
+        process.setArguments(arguments)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         # The virtual screen is a Wayland feature; whatever platform URDP
         # itself runs on (xcb, offscreen), the tool must talk to KWin.
