@@ -1501,7 +1501,8 @@ class FingerprintTest(unittest.TestCase):
         whole = ":".join(f"{b:02X}" for b in range(32))
         lines = fingerprint_lines(whole).split("\n")
         self.assertEqual(len(lines), 2)
-        self.assertEqual(":".join(lines), whole)
+        self.assertEqual(" ".join(lines).split(), whole.split(":"))
+        self.assertNotIn(":", fingerprint_lines(whole))  # as Chrome shows it
         self.assertEqual(fingerprint_lines(""), "")
 
     @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
@@ -1520,7 +1521,7 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(out["running"], [True] * 3)
         self.assertEqual(out["after"], [False] * 3)
         self.assertEqual(len(out["fingerprint"].split(":")), 32)
-        self.assertEqual(out["text"].replace("\n", ":"), out["fingerprint"])
+        self.assertEqual(out["text"].split(), out["fingerprint"].split(":"))
 
 
 class RecoveryTest(unittest.TestCase):

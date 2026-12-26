@@ -16,9 +16,10 @@ _screen: tablet.TabletScreen | None = None
 
 
 def fingerprint_lines(fingerprint: str, per_line: int = 16) -> str:
-    """AB:CD:... broken into lines, so 32 bytes fit the window."""
+    """AB:CD:... written as Chrome's certificate viewer writes it (AB CD ...)
+    and broken into lines, so 32 bytes fit the window."""
     parts = [p for p in fingerprint.split(":") if p]
-    return "\n".join(":".join(parts[i:i + per_line])
+    return "\n".join(" ".join(parts[i:i + per_line])
                      for i in range(0, len(parts), per_line))
 
 

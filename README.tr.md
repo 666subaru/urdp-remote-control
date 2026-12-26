@@ -259,8 +259,9 @@ gereken **tek bir port** vardır (varsayılan 1701).
   alamaz; bu yüzden ilk seferde tabletin tarayıcısı bağlantının gizli
   olmadığını söyler: *Gelişmiş*'i seçip devam edin. Tabletin bu bilgisayara
   ulaştığından emin olmak için orada adresin yanındaki uyarıya dokunun,
-  sertifikayı açın ve SHA-256 parmak izini URDP penceresinin paylaşım
-  sırasında gösterdiğiyle karşılaştırın. Tarayıcı sertifikayı uyarı
+  sertifikayı açın ve SHA-256 parmak izini (Chrome'da ortak anahtarınkini
+  değil, sertifikanınkini) URDP penceresinin paylaşım sırasında
+  gösterdiğiyle karşılaştırın. Tarayıcı sertifikayı uyarı
   sayfasında da açtırıyorsa devam etmeden önce bakın: URDP'nin olmayan bir
   sayfa kodu adresten ya da tarayıcının sakladığı yerden okuyabilir. Parmak
   izleri farklıysa araya biri girmiştir: **Yeni Kod**'a basın, tabletin

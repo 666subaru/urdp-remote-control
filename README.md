@@ -260,8 +260,8 @@ reachable from the network.
   time the tablet's browser warns that the connection is not private:
   choose *Advanced* and continue. To be sure the tablet reached this
   computer, tap the warning beside the address there, open the certificate
-  and compare its SHA-256 fingerprint with the one URDP's window shows while
-  sharing. If the browser lets you open the certificate on the warning page,
+  and compare its SHA-256 fingerprint (in Chrome the certificate's, not the
+  public key's) with the one URDP's window shows while sharing. If the browser lets you open the certificate on the warning page,
   check it before continuing: a page that is not URDP's could read the code
   from the address or from what the browser kept. If the fingerprints differ,
   someone is in between: press **New Code**, close every tab with the address
