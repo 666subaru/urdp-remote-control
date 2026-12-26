@@ -257,8 +257,17 @@ gereken **tek bir port** vardır (varsayılan 1701).
   içinde saklanır) ve sayfayı HTTPS ile sunar; eski bir `http://` adresi
   oraya yönlendirilir. Yerel bir adres tarayıcının güvendiği bir sertifika
   alamaz; bu yüzden ilk seferde tabletin tarayıcısı bağlantının gizli
-  olmadığını söyler: *Gelişmiş*'i seçip devam edin. `openssl` yoksa sayfa
-  düz HTTP'de kalır; mikrofon ve kamera sunulmaz.
+  olmadığını söyler: *Gelişmiş*'i seçip devam edin. Tabletin bu bilgisayara
+  ulaştığından emin olmak için orada adresin yanındaki uyarıya dokunun,
+  sertifikayı açın ve SHA-256 parmak izini URDP penceresinin paylaşım
+  sırasında gösterdiğiyle karşılaştırın. Tarayıcı sertifikayı uyarı
+  sayfasında da açtırıyorsa devam etmeden önce bakın: URDP'nin olmayan bir
+  sayfa kodu adresten ya da tarayıcının sakladığı yerden okuyabilir. Parmak
+  izleri farklıysa araya biri girmiştir: **Yeni Kod**'a basın, tabletin
+  tarayıcısında adresin açık olduğu bütün sekmeleri kapatın, sonra
+  güvendiğiniz bir ağdan ya da USB kablosuyla bağlanın; aradaki kişi ekranı
+  görmüş ve bu bilgisayarda yazmış olabilir. `openssl` yoksa sayfa düz
+  HTTP'de kalır; mikrofon ve kamera sunulmaz.
 - **Ekran açık kalır.** Sayfa ekranı uyanık tutma kilidi alır, ayrıca
   görüntünün arkasında küçük, sessiz bir video oynatır; kilit olmayan yerde
   de Android ekranı karartmaz. Sayfa görünmezken (tabletin ekranı kapalı,
@@ -275,8 +284,10 @@ gereken **tek bir port** vardır (varsayılan 1701).
 - **Kodu bilen bu oturumu yönetir.** Klavye, terminaller dahil her pencereye
   ulaşır; bilgisayara takılı bir klavye gibidir. Bağlantı şifrelidir; ağı
   izleyen bir şey görmez. Ama tarayıcı URDP'nin sertifikasını başka birinden
-  ayıramaz; ağın trafiğini değiştirebilen biri tablet ilk bağlandığında (düz
-  HTTP'de her zaman) bu bilgisayar gibi görünebilir. Güvendiğiniz ev ya da ofis ağında veya Tailscale
+  ayıramaz; ağın trafiğini değiştirebilen biri tablet ilk bağlandığında bu
+  bilgisayar gibi görünebilir. Sertifikanın parmak izini karşılaştırmak (bkz.
+  HTTPS) bunun olup olmadığını gösterir; düz HTTP'de bunu gösteren bir şey
+  yoktur ve her an olabilir. Güvendiğiniz ev ya da ofis ağında veya Tailscale
   gibi bir VPN üzerinden kullanın. Bu bilgisayarın diğer kullanıcıları VNC
   parolasını süreç listesinden okuyabilir (`krfb-virtualmonitor` onu yalnız
   argüman olarak alır) ve ekranı görebilir, yönetemez.

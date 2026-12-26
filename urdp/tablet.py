@@ -1277,6 +1277,7 @@ class TabletScreen(QObject):
         self._tell_lock = threading.Lock()
         self._tls_context: ssl.SSLContext | None = None
         self._tls_tried = False
+        self._tls_print = ""
         self._video: tuple[_Bridge, _Viewer] | None = None
         self._video_ready = False
         self._video_kbits = tabletvideo.START_KBITS
@@ -1306,7 +1307,16 @@ class TabletScreen(QObject):
         if not self._tls_tried:
             self._tls_tried = True
             self._tls_context = tablettls.context()
+            # The window must show the certificate the tablet gets.
+            if self._tls_context is not None:
+                self._tls_print = tablettls.served_fingerprint(
+                    self._tls_context)
         return self._tls_context
+
+    def tls_fingerprint(self) -> str:
+        """SHA-256 of the page's certificate, as AB:CD:..., or ""."""
+        self.tls()
+        return self._tls_print
 
     def url(self, address: str) -> str:
         scheme = "https" if self.tls() is not None else "http"

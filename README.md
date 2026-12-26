@@ -258,8 +258,17 @@ reachable from the network.
   and serves the page over HTTPS; an old `http://` address is sent on. A
   local address cannot have a certificate a browser trusts, so the first
   time the tablet's browser warns that the connection is not private:
-  choose *Advanced* and continue. Without `openssl` the page stays on plain
-  HTTP and the microphone and camera are not offered.
+  choose *Advanced* and continue. To be sure the tablet reached this
+  computer, tap the warning beside the address there, open the certificate
+  and compare its SHA-256 fingerprint with the one URDP's window shows while
+  sharing. If the browser lets you open the certificate on the warning page,
+  check it before continuing: a page that is not URDP's could read the code
+  from the address or from what the browser kept. If the fingerprints differ,
+  someone is in between: press **New Code**, close every tab with the address
+  in the tablet's browser, then connect over a network you trust or by USB
+  cable; whoever was in between may already have seen the screen and typed
+  on this computer. Without `openssl` the page stays on plain HTTP and the
+  microphone and camera are not offered.
 - **Screen stays on.** The page holds a screen wake lock and also plays a
   tiny silent video behind the picture, which keeps Android from dimming the
   tablet where the wake lock is not available. While the page is hidden (the
@@ -278,7 +287,9 @@ reachable from the network.
   connection is encrypted, so someone who watches the network sees nothing;
   but the browser cannot tell URDP's certificate from another one, so someone
   who can alter the network's traffic could pose as this computer when the
-  tablet first connects (or on plain HTTP, at any time). Use it on a home or office network you trust, or over a VPN such as
+  tablet first connects. Comparing the certificate's fingerprint (see HTTPS)
+  shows whether that happened; on plain HTTP nothing shows it, and it can
+  happen at any time. Use it on a home or office network you trust, or over a VPN such as
   Tailscale. Other users of this computer can read the VNC password from the
   process list (`krfb-virtualmonitor` takes it only as an argument) and view,
   not control, the screen.

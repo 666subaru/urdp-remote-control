@@ -99,6 +99,39 @@ def fingerprint() -> str:
     return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
 
 
+def served_fingerprint(made: ssl.SSLContext) -> str:
+    """SHA-256 of the certificate *made* hands to a browser, as browsers show
+    it, or "".  Taken from a handshake in memory rather than from the file,
+    so it is the one the tablet gets even if the file has changed since or
+    holds a chain."""
+    asks = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    asks.check_hostname = False
+    asks.verify_mode = ssl.CERT_NONE
+    s_in, s_out, c_in, c_out = (ssl.MemoryBIO() for _ in range(4))
+    server = made.wrap_bio(s_in, s_out, server_side=True)
+    client = asks.wrap_bio(c_in, c_out)
+    done = {server: False, client: False}
+    try:
+        for _ in range(10):
+            for side in (client, server):
+                if not done[side]:
+                    try:
+                        side.do_handshake()
+                        done[side] = True
+                    except ssl.SSLWantReadError:
+                        pass
+            s_in.write(c_out.read())
+            c_in.write(s_out.read())
+            if done[client]:
+                break
+        der = client.getpeercert(binary_form=True) if done[client] else None
+    except (ssl.SSLError, ValueError):
+        return ""
+    if not der:
+        return ""
+    return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
+
+
 def keep_short(sock: socket.socket) -> None:
     """Lets only a little wait unsent on *sock*, a connection to the tablet.
     The kernel's own buffer grows to megabytes: on a slow Wi-Fi every new

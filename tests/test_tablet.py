@@ -1287,6 +1287,49 @@ class TlsTest(unittest.TestCase):
         self.assertIsNotNone(tablettls.context())
         self.assertEqual(tablettls.fingerprint(), first)    # not made again
 
+    def test_screen_shows_the_certificate_it_serves(self):
+        # What the window shows must be what a browser gets.
+        import hashlib
+        from urdp import tablettls
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        with self.client.wrap_socket(raw) as sock:
+            der = sock.getpeercert(binary_form=True)
+        served = ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
+        self.assertEqual(tablet.TabletScreen().tls_fingerprint(), served)
+        with unittest.mock.patch.object(tablettls, "context",
+                                        return_value=None):
+            self.assertEqual(tablet.TabletScreen().tls_fingerprint(), "")
+
+    def test_a_chain_still_shows_the_certificate_served(self):
+        # A leaf signed by an authority, both in cert.pem: the leaf counts.
+        import hashlib
+        from urdp import tablettls
+        folder = Path(self.tmp.name) / "urdp" / "tablet-tls"
+        work = Path(self.tmp.name)
+
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=work, check=True,
+                           capture_output=True, timeout=30)
+        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+                "-subj", "/CN=Test Authority", "-keyout", "ca.key",
+                "-out", "ca.pem")
+        openssl("req", "-new", "-key", str(folder / "key.pem"),
+                "-subj", "/CN=Test Leaf", "-out", "leaf.csr")
+        openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem",
+                "-CAkey", "ca.key", "-set_serial", "2", "-days", "1",
+                "-out", "leaf.pem")
+        leaf, ca = ((work / name).read_text("ascii")
+                    for name in ("leaf.pem", "ca.pem"))
+        (folder / "cert.pem").write_text(leaf + ca, "ascii")
+
+        def sha(pem):
+            der = ssl.PEM_cert_to_DER_cert(pem)
+            return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
+        served = tablettls.served_fingerprint(tablettls.context())
+        self.assertEqual(served, sha(leaf))
+        self.assertNotEqual(served, sha(ca))
+
     def test_page_comes_over_https(self):
         request = urllib.request.Request(f"https://127.0.0.1:{self.port}/")
         with urllib.request.urlopen(request, context=self.client) as r:
@@ -1419,6 +1462,65 @@ class TlsTest(unittest.TestCase):
                 self.assertEqual((first, data), (0x8A, b"ping"))    # pong
         self.assertEqual(got, frames)
         sock.close()
+
+
+# Runs in a child process: a window needs a QApplication, and the tests
+# here share a QCoreApplication.
+_DIALOG_PROBE = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from PyQt6.QtWidgets import QApplication
+app = QApplication([])
+from urdp import tabletcamera, tablettls, tabletdialog, tabletvideo
+# Not wanted here, and asking GStreamer can take seconds.
+tabletvideo.available = tabletcamera.available = lambda: False
+dialog = tabletdialog.TabletDialog()
+screen = dialog.screen_
+def seen():
+    return [not w.isHidden() for w in (
+        dialog.tls_print_note, dialog.tls_print, dialog.tls_print_differs)]
+out = {"before": seen()}
+screen._server = object()                 # as if sharing had started
+dialog._show_state("waiting", "")
+out["running"] = seen()
+out["text"] = dialog.tls_print.text()
+out["fingerprint"] = tablettls.fingerprint()
+screen._server = None
+dialog._show_state("stopped", "")
+out["after"] = seen()
+print(json.dumps(out))
+"""
+
+
+class FingerprintTest(unittest.TestCase):
+    """The window shows the certificate's fingerprint, to be compared with
+    the one in the tablet's browser."""
+
+    def test_lines(self):
+        from urdp.tabletdialog import fingerprint_lines
+        whole = ":".join(f"{b:02X}" for b in range(32))
+        lines = fingerprint_lines(whole).split("\n")
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(":".join(lines), whole)
+        self.assertEqual(fingerprint_lines(""), "")
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_window_shows_it_while_sharing_over_https(self):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "XDG_CONFIG_HOME": tmp,
+                   "XDG_CACHE_HOME": str(Path(tmp) / "cache")}
+            done = subprocess.run(
+                [sys.executable, "-c", _DIALOG_PROBE, str(root)], cwd=tmp,
+                env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["before"], [False] * 3)
+        self.assertEqual(out["running"], [True] * 3)
+        self.assertEqual(out["after"], [False] * 3)
+        self.assertEqual(len(out["fingerprint"].split(":")), 32)
+        self.assertEqual(out["text"].replace("\n", ":"), out["fingerprint"])
 
 
 class RecoveryTest(unittest.TestCase):

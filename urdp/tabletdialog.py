@@ -15,6 +15,13 @@ from .widgets import body, hint
 _screen: tablet.TabletScreen | None = None
 
 
+def fingerprint_lines(fingerprint: str, per_line: int = 16) -> str:
+    """AB:CD:... broken into lines, so 32 bytes fit the window."""
+    parts = [p for p in fingerprint.split(":") if p]
+    return "\n".join(":".join(parts[i:i + per_line])
+                     for i in range(0, len(parts), per_line))
+
+
 def shared() -> tablet.TabletScreen:
     """One tablet screen per process; it outlives a window rebuilt for a
     language change."""
@@ -140,6 +147,32 @@ class TabletDialog(QDialog):
             "Advanced, then continue to the address."))
         self.tls_note.setVisible(False)
         layout.addWidget(self.tls_note)
+        # Someone who can alter the network's traffic could pose as this
+        # computer with a certificate of their own; the fingerprint tells.
+        self.tls_print_note = hint(_(
+            "To be sure the tablet reached this computer, tap the warning "
+            "beside the address in its browser, open the certificate and "
+            "check that its SHA-256 fingerprint is this one:"))
+        self.tls_print_note.setVisible(False)
+        layout.addWidget(self.tls_print_note)
+        self.tls_print = QLabel()
+        self.tls_print.setFont(mono)
+        self.tls_print.setTextFormat(Qt.TextFormat.PlainText)
+        self.tls_print.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tls_print.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        self.tls_print.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.tls_print.setVisible(False)
+        layout.addWidget(self.tls_print)
+        # By then a page that is not ours has had the code. Its tab must go
+        # too: the certificate is no part of the address, so the browser
+        # would hand that page the new code and let it reach us.
+        self.tls_print_differs = hint(_(
+            "If it is different, someone is in between: press New Code, close "
+            "every tab with this address in the tablet's browser, then "
+            "connect over a network you trust or by USB cable."))
+        self.tls_print_differs.setVisible(False)
+        layout.addWidget(self.tls_print_differs)
         self.camera_note = hint(_(
             "Programs that use PipeWire see the camera (OBS, Firefox). For "
             "every program, load the v4l2loopback module; the README tells "
@@ -300,7 +333,13 @@ class TabletDialog(QDialog):
         for widget in (self.code_image, self.address, self.btn_copy,
                        self.btn_cable):
             widget.setVisible(running)
-        self.tls_note.setVisible(running and self._url().startswith("https:"))
+        https = running and self._url().startswith("https:")
+        self.tls_note.setVisible(https)
+        self.tls_print.setText(fingerprint_lines(
+            self.screen_.tls_fingerprint()) if https else "")
+        for widget in (self.tls_print_note, self.tls_print,
+                       self.tls_print_differs):
+            widget.setVisible(bool(self.tls_print.text()))
         self.camera_note.setVisible(self.screen_.camera_kind == "pipewire")
         self.others.setVisible(running and len(self.addresses) > 1)
         self.adjustSize()
