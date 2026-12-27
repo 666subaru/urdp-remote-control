@@ -1042,6 +1042,22 @@ class FileListShimTest(unittest.TestCase):
         os.chmod(cache, 0o777)
         self.assertEqual(fileshim.ensure()[0], None)
 
+    def test_group_writable_cache_is_taken_back(self):
+        # With the umask of Debian and Ubuntu the folder comes out group
+        # writable, and so would the library.
+        self._compiler()
+        self.addCleanup(os.umask, os.umask(0o002))
+        cache = Path(self.tmp.name) / "urdp"
+        cache.mkdir()
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o775)
+        target = fileshim.library_path()
+        target.write_bytes(b"somebody else's")
+        self.assertEqual(fileshim.ensure(), (target, "built"))
+        self.assertNotEqual(target.read_bytes(), b"somebody else's")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(fileshim.ensure(), (target, "cached"))
+
     def test_bundled_library_wins_over_building(self):
         lib = Path(self.tmp.name) / "libfilelist.so"
         lib.write_bytes(b"")

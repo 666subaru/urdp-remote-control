@@ -63,6 +63,23 @@ def _private(path: Path) -> bool:
     return not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
 
 
+def _claim(folder: Path) -> bool:
+    """Make *folder* writable for us alone; False if it is not ours to take.
+
+    Under a umask of 002, the default on Debian and Ubuntu, folders come out
+    writable for the group.
+    """
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _private(folder):
+        return True
+    st = folder.lstat()
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_mode & stat.S_IWOTH):
+        return False
+    folder.chmod(0o700)
+    return True
+
+
 def ensure(sources: tuple[Path, ...] = SOURCES) -> tuple[Path | None, str]:
     """Return (library, note).  The library is None when it cannot be built."""
     if sources == SOURCES and PREBUILT.is_file():
@@ -71,17 +88,19 @@ def ensure(sources: tuple[Path, ...] = SOURCES) -> tuple[Path | None, str]:
         target = library_path(sources)
     except OSError as exc:
         return None, f"source missing: {exc}"
-    if not _private(target.parent):
-        return None, "cache directory is not private"
-    if target.exists():
-        if not _private(target):
-            return None, "cached library is not private"
-        return target, "cached"
+    try:
+        if not _claim(target.parent):
+            return None, "cache directory is not private"
+        if os.path.lexists(target):
+            if _private(target):
+                return target, "cached"
+            target.unlink()
+    except OSError as exc:
+        return None, f"cache directory: {exc}"
     compiler = next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
     if compiler is None:
         return None, "no C compiler (cc, gcc or clang)"
     try:
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         partial = target.with_suffix(f".{os.getpid()}.tmp")
         result = subprocess.run(
             [compiler, "-O2", "-shared", "-fPIC", "-o", str(partial),
@@ -90,6 +109,7 @@ def ensure(sources: tuple[Path, ...] = SOURCES) -> tuple[Path | None, str]:
         if result.returncode != 0:
             partial.unlink(missing_ok=True)
             return None, "build failed: " + result.stderr.strip()[-300:]
+        partial.chmod(0o700)
         partial.replace(target)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"build failed: {exc}"
