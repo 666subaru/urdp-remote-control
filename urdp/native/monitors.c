@@ -150,16 +150,16 @@ static int used(int* index, int count)
 			index[n] = n;
 		return n;
 	}
-	while (n < count) {
-		char* end;
-		long i = strtol(s, &end, 10);
-		if (end == s)
-			break;
-		if (i >= 0 && i < count)
-			index[n++] = (int)i;
-		if (*end != ',')
-			break;
-		s = end + 1;
+	/* Not strtol: built with a new glibc it would need that glibc to load. */
+	while (n < count && *s >= '0' && *s <= '9') {
+		int i = 0;
+		for (; *s >= '0' && *s <= '9'; s++)
+			if (i <= MAX_MONITORS)
+				i = i * 10 + (*s - '0');
+		if (i < count)
+			index[n++] = i;
+		if (*s == ',')
+			s++;
 	}
 	return n;
 }
