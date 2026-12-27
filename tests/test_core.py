@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -371,6 +372,116 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual([], problems)
 
 
+class SessionEndTest(unittest.TestCase):
+    """What the user is told when FreeRDP exits.
+
+    The lines are FreeRDP 3.33.1's own, from sessions with a Windows computer
+    and with FreeRDP's sample server.
+    """
+
+    OPENED = ("[INFO][com.freerdp.gdi] - [gdi_init_ex]: Local framebuffer "
+              "format  PIXEL_FORMAT_BGRX32\n")
+    DROPPED = ("[ERROR][com.freerdp.core] - [transport_read_layer]: "
+               "ERRCONNECT_CONNECT_TRANSPORT_FAILED [0x0002000D]\n")
+    @staticmethod
+    def end(exit_code: int, *lines: str) -> tuple[bool, str]:
+        from urdp.session import Session
+        session = Session()
+        session._stderr = list(lines)
+        return session._diagnose(exit_code)
+
+    @contextlib.contextmanager
+    def session(self, script: str, library: Path | None = None, **fields):
+        """A session whose client is a shell script instead of FreeRDP."""
+        from PyQt6.QtCore import QCoreApplication
+        from urdp import session as session_module
+        self.app = QCoreApplication.instance() or QCoreApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            client = Path(folder) / "xfreerdp3"
+            client.write_text("#!/bin/sh\n" + script)
+            client.chmod(0o755)
+            with unittest.mock.patch.object(
+                    session_module, "find_client", return_value=str(client)), \
+                unittest.mock.patch.object(
+                    session_module.fileshim, "ensure",
+                    return_value=(library, "no C compiler")), \
+                unittest.mock.patch.dict(
+                    os.environ, {"XDG_CACHE_HOME": folder, "DISPLAY": "",
+                                 "LD_PRELOAD": ""}):
+                session = session_module.Session()
+                self.assertIsNone(session.start(Profile(
+                    host="pc", username="u", kbd_layout="0x409", **fields)))
+                try:
+                    yield session
+                finally:
+                    session.stop()
+
+    def test_every_session_gets_the_library(self):
+        # With the clipboard off it still has the monitors to correct, and
+        # with a single monitor the files to paste.
+        with tempfile.NamedTemporaryFile(suffix=".so") as library:
+            for monitors, fields in (
+                    ("", {"multimon": True, "clipboard": True}),
+                    ("", {"multimon": True, "clipboard": False}),
+                    ("0,2", {"multimon": True, "monitors": [0, 2]}),
+                    ("1", {"multimon": True, "monitors": [1]}),
+                    ("", {"multimon": False, "span": True}),
+                    ("", {"multimon": False, "extra_args": "/multimon"}),
+                    ("unset", {"multimon": False,
+                               "display_mode": "fullscreen"}),
+                    ("unset", {"multimon": False, "display_mode": "window"})):
+                with self.subTest(**fields), self.session(
+                        'echo "<$LD_PRELOAD|${URDP_JOIN_MONITORS-unset}>"\n',
+                        Path(library.name), **fields) as session:
+                    session._process.waitForFinished(5000)
+                    self.assertIn(f"<{library.name}|{monitors}>",
+                                  session.output)
+
+    def test_refused_monitor_layout_is_explained(self):
+        gaps = ("[ERROR][com.freerdp.settings] - [monitor_has_gaps]: Monitor "
+                "configuration has gaps! Monitor 1 does not have any "
+                "neighbor\n")
+        invalid = ("[ERROR][com.freerdp.settings] - [freerdp_settings_check_"
+                   "client_after_preconnect]: Invalid or unsupported monitor "
+                   "configuration detected\n")
+        refused = ("[ERROR][com.freerdp.core] - [freerdp_connect_begin]: "
+                   "ERRCONNECT_PRE_CONNECT_FAILED [0x00020001]\n")
+        ok, message = self.end(136, gaps, invalid, refused)
+        self.assertFalse(ok)
+        self.assertIn("Monitors to use", message)
+        self.assertNotIn("fractional scaling", message)
+        # Without the library the cause may be the rounding it corrects.
+        ends = []
+        with self.session(f"cat >&2 <<'END'\n{gaps}{invalid}{refused}END\n"
+                          "read wait; exit 136\n") as session:
+            session.finished.connect(lambda *end: ends.append(end))
+            session._process.waitForFinished(5000)
+        self.assertEqual(len(ends), 1)
+        self.assertFalse(ends[0][0])
+        self.assertIn("Monitors to use", ends[0][1])
+        self.assertIn("fractional scaling", ends[0][1])
+        self.assertIn("no C compiler", ends[0][1])
+        # So it may when the loader would not take it.
+        ok, message = self.end(
+            136, "ERROR: ld.so: object '/x/libfilelist-1.so' from LD_PRELOAD "
+            "cannot be preloaded (failed to map segment): ignored.\n",
+            gaps, invalid, refused)
+        self.assertIn("failed to map segment", message)
+        # An overlap beside a third monitor is logged without a gap.
+        ok, message = self.end(
+            136, "[ERROR] Mulitimonitor mode requested, but local layout has "
+            "gaps or overlapping areas!\n", refused)
+        self.assertIn("Monitors to use", message)
+        # The line after it says no more than that something is wrong: here
+        # it is the size of a window.
+        ok, message = self.end(
+            136, "[ERROR][com.freerdp.settings] - [freerdp_settings_check_"
+            "client_after_preconnect]: Monitor configuration virtual desktop "
+            "height must be 200 <= 100 <= 32766\n", invalid, refused)
+        self.assertFalse(ok)
+        self.assertNotIn("Monitors to use", message)
+
+
 class RdpFileTest(unittest.TestCase):
     def test_round_trip(self):
         original = Profile(host="pc.local", port=3390, username="halo",
@@ -702,6 +813,137 @@ class FileListShimTest(unittest.TestCase):
         result = subprocess.run([str(binary)], capture_output=True, text=True,
                                 timeout=10)
         self.assertEqual(result.stdout, "file:///t/x/ok.txt\n")
+
+    def _compiler(self):
+        import shutil
+        compiler = next((c for c in ("cc", "gcc", "clang")
+                         if shutil.which(c)), None)
+        if compiler is None:
+            self.skipTest("no C compiler")
+        return compiler
+
+    def test_monitor_edges_a_pixel_apart_are_moved_together(self):
+        import subprocess
+        compiler = self._compiler()
+        cases = {
+            # What a scaled XWayland reported: DP-2 ends at 2901, eDP-1
+            # starts at 2902; the 4K monitor touches already.
+            "seen": "{2902,347,3264,1836},{0,347,2901,1813},{6166,0,3840,2160}",
+            "over": "{0,0,1921,1080},{1920,0,1920,1080}",
+            "below": "{0,0,1920,1079},{0,1080,1920,1080}",
+            "far": "{0,0,1920,1080},{1930,0,1920,1080}",
+            "clone": "{0,0,1920,1080},{0,0,1920,1080}",
+            "corner": "{0,0,1919,1080},{1920,1080,1920,1080}",
+            # Touches the upper monitor on its right already: a lower one a
+            # pixel off must not pull the edge into the upper one.
+            "touching": "{0,0,1920,1080},{1920,0,1920,540},"
+                        "{1921,540,1919,540}",
+            # One neighbour a pixel in, one a pixel off; and two at different
+            # distances: the edge goes to the first, so it overlaps neither.
+            "between": "{0,0,1920,1080},{1919,0,1920,540},{1921,540,1920,540}",
+            "nearest": "{0,0,1920,1080},{1922,0,1920,540},{1921,540,1920,540}",
+            # Two 2560x1440 at 150 %: stretching one would make it 2561 wide,
+            # and some servers cannot do with an odd width.
+            "even": "{0,0,2560,1440},{2561,0,2560,1440}",
+        }
+        harness = Path(self.tmp.name) / "m.c"
+        harness.write_text(
+            f'#include "{fileshim.MONITORS}"\n#include <stdio.h>\n'
+            "static void run(const char *name, Box *b, int n) {\n"
+            "  touch(b, n); printf(\"%s\", name);\n"
+            "  for (int i = 0; i < n; i++)\n"
+            "    printf(\" %ld,%ld,%ld,%ld\", b[i].x, b[i].y, b[i].w, b[i].h);\n"
+            "  printf(\"\\n\");\n}\n"
+            "int main(void) {\n"
+            + "".join(f"  {{ Box b[] = {{{boxes}}};\n"
+                      f"    run(\"{name}\", b, sizeof b / sizeof *b); }}\n"
+                      for name, boxes in cases.items())
+            + "  return 0;\n}\n")
+        binary = Path(self.tmp.name) / "m"
+        subprocess.run([compiler, "-Wall", "-o", str(binary), str(harness),
+                        "-ldl"], check=True, capture_output=True)
+        out = subprocess.run([str(binary)], capture_output=True, text=True,
+                             timeout=10).stdout.splitlines()
+        self.assertEqual(out, [
+            "seen 2902,347,3264,1836 0,347,2902,1813 6166,0,3840,2160",
+            "over 0,0,1920,1080 1920,0,1920,1080",
+            "below 0,0,1920,1080 0,1080,1920,1080",
+            "far 0,0,1920,1080 1930,0,1920,1080",        # a real gap stays
+            "clone 0,0,1920,1080 0,0,1920,1080",
+            "corner 0,0,1919,1080 1920,1080,1920,1080",  # not beside it
+            "touching 0,0,1920,1080 1920,0,1920,540 1920,540,1920,540",
+            "between 0,0,1918,1080 1918,0,1922,540 1918,540,1922,540",
+            "nearest 0,0,1920,1080 1920,0,1922,540 1920,540,1922,540",
+            "even 0,0,2560,1440 2560,0,2560,1440",
+        ])
+
+    def test_preloaded_library_corrects_what_x11_reports(self):
+        # A stand-in for libXrandr and libXinerama reports one monitor two
+        # pixels short of the next; a program asks it the way xfreerdp3 does.
+        import subprocess
+        compiler = self._compiler()
+        folder = Path(self.tmp.name)
+        types = ("typedef struct { unsigned long name; int primary, automatic,"
+                 " noutput, x, y, width, height, mwidth, mheight;"
+                 " unsigned long *outputs; } MonitorInfo;\n"
+                 "typedef struct { int screen_number; short x_org, y_org,"
+                 " width, height; } ScreenInfo;\n")
+        (folder / "x11.c").write_text(
+            types
+            + "static MonitorInfo m[2] = {{.y = 347, .width = 2901,\n"
+              "  .height = 1813}, {.x = 2903, .y = 347, .width = 3264,\n"
+              "  .height = 1836}};\n"
+              "static ScreenInfo s[2] = {{0, 0, 347, 2901, 1813},\n"
+              "                          {1, 2903, 347, 3264, 1836}};\n"
+              "MonitorInfo *XRRGetMonitors(void *d, unsigned long w, int a,\n"
+              "                            int *n) { *n = 2; return m; }\n"
+              "ScreenInfo *XineramaQueryScreens(void *d, int *n) {\n"
+              "  *n = 2; return s; }\n")
+        (folder / "ask.c").write_text(
+            "#include <stdio.h>\n" + types
+            + "MonitorInfo *XRRGetMonitors(void *, unsigned long, int, int *);\n"
+              "ScreenInfo *XineramaQueryScreens(void *, int *);\n"
+              "int main(void) { int n = 0;\n"
+              "  MonitorInfo *m = XRRGetMonitors(0, 0, 1, &n);\n"
+              "  ScreenInfo *s = XineramaQueryScreens(0, &n);\n"
+              '  printf("%d+%d %d+%d", m[0].width, m[1].x,\n'
+              "         s[0].width, s[1].x_org); return 0; }\n")
+        subprocess.run([compiler, "-shared", "-fPIC", "-o",
+                        str(folder / "libx11stub.so"), str(folder / "x11.c")],
+                       check=True, capture_output=True)
+        subprocess.run([compiler, "-o", str(folder / "ask"),
+                        str(folder / "ask.c"), "-L" + str(folder),
+                        "-lx11stub", "-Wl,-rpath," + str(folder)],
+                       check=True, capture_output=True)
+        library, note = fileshim.ensure()
+        self.assertIsNotNone(library, note)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("LD_PRELOAD", "URDP_JOIN_MONITORS")}
+        for extra, widths in (
+                ({}, "2901+2903 2901+2903"),
+                # A session on a single monitor: the library is there for
+                # the clipboard and leaves the monitor alone.
+                ({"LD_PRELOAD": str(library)}, "2901+2903 2901+2903"),
+                ({"LD_PRELOAD": str(library), "URDP_JOIN_MONITORS": "0"},
+                 "2901+2903 2901+2903"),
+                ({"LD_PRELOAD": str(library), "URDP_JOIN_MONITORS": "1,0"},
+                 "2902+2902 2902+2902"),
+                ({"LD_PRELOAD": str(library), "URDP_JOIN_MONITORS": ""},
+                 "2902+2902 2902+2902")):
+            with self.subTest(extra=list(extra)):
+                result = subprocess.run(
+                    [str(folder / "ask")], capture_output=True, text=True,
+                    timeout=10, env={**env, **extra})
+                self.assertEqual(result.stdout, widths)
+
+    def test_library_name_follows_every_source(self):
+        a = Path(self.tmp.name) / "a.c"
+        b = Path(self.tmp.name) / "b.c"
+        a.write_text("int a;\n")
+        b.write_text("int b;\n")
+        first = fileshim.library_path((a, b))
+        b.write_text("int b2;\n")
+        self.assertNotEqual(fileshim.library_path((a, b)), first)
 
     def test_cache_not_private_is_refused(self):
         cache = Path(self.tmp.name) / "urdp"

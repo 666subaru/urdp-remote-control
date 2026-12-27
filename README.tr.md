@@ -30,6 +30,7 @@ arayüzdür.** FreeRDP kurulu değilse hiçbir şey yapamaz, o yüzden ilk şart
 |---|---|---|
 | **FreeRDP 3** (`xfreerdp3`) | Bağlantıyı asıl kuran program | **Evet** |
 | **PyQt6** | Arayüz | **Evet** |
+| C derleyicisi (`gcc` ya da `clang`) | İlk kullanımda FreeRDP için küçük bir düzeltme kütüphanesi derler: kesirli ölçekte birden çok monitör, Windows'a kopyalanan büyük dosyalar ve FreeRDP 3.33 öncesinde Windows'ta kopyalanan dosyalar | Hayır, ama bunlar onsuz çalışmaz (AppImage'da kütüphane derlenmiş olarak var) |
 | `libsecret` (`secret-tool`) | Parolayı KDE Cüzdan / GNOME Keyring'de saklamak | Hayır, ama parola kaydetme onsuz çalışmaz |
 | `krfb` (`krfb-virtualmonitor`) | İkinci ekran (yalnız KDE Plasma Wayland) | Hayır |
 | `pactl`, `parec` (`libpulse` / `pipewire-pulse`) | İkinci ekran sesi | Hayır |
@@ -85,7 +86,7 @@ chmod +x URDP-Remote-Control-x86_64.AppImage
 ./URDP-Remote-Control-x86_64.AppImage
 ```
 
-İçinde Python, PyQt6 ve dosya kopyalama düzeltmesi var, derleyici gerekmez.
+İçinde Python, PyQt6 ve FreeRDP düzeltmeleri var, derleyici gerekmez.
 FreeRDP **içinde değil**: uzak sunucudan gelen her şeyi o işliyor ve sık
 güvenlik güncellemesi alıyor, bu yüzden dağıtımınızın güncel tuttuğu sistem
 paketi olarak kalıyor. Eksikse uygulama kurmayı önerir (yukarıya bakın).
@@ -157,6 +158,8 @@ Beş sekmedeki her mstsc seçeneğinin karşılığı vardır. Ek olarak:
 - HiDPI ölçekleme
 - Klasör yönlendirmede istediğiniz kadar paylaşım
 - "Komutu Göster" ile üretilen `xfreerdp3` komutunu görüp betiğe kopyalama
+  (URDP ayrıca FreeRDP düzeltmelerini de önceden yükler, bkz.
+  [Bilinen sınırlar](#bilinen-sınırlar))
 - **Sına** düğmesi: bağlanmadan önce adı çözer ve 3389 portunu yoklar
 
 Karşılığı olmayan tek şey mstsc'nin "Uzak bilgisayarda oturum açmak için bir web
@@ -354,7 +357,7 @@ Aynı yoklamayı Genel sekmesindeki **Sına** düğmesiyle bağlanmadan önce de
   üretemediğinde listeyi kendisi oluşturur. Sistem C derleyicisiyle (`cc`) bir
   kez derlenip `~/.cache/urdp/` altında saklanır; derleyici yoksa oturum yine
   çalışır, yalnızca bu düzeltme olmaz. FreeRDP 3.33 çeviriyi kendisi düzeltti;
-  o sürümde kütüphane araya girmez.
+  o sürümde kütüphanenin bu kısmı araya girmez.
 
 - **Windows'a büyük dosya kopyalamak.** `xfreerdp3`, X seçimi her yeniden
   duyurulduğunda yerel dosya listesini siler; Wayland masaüstü bunu oturum
@@ -362,6 +365,16 @@ Aynı yoklamayı Genel sekmesindeki **Sına** düğmesiyle bağlanmadan önce de
   kopyalamanın ortasında "belirtilmemiş hata" verir. Aynı kütüphane, sunucu
   yeni pano içeriği duyurmadıkça listeyi korur. Aktarım sırasında Windows'ta
   başka bir şey kopyalamak aktarımı yine keser.
+
+- **Kesirli ölçekte birden çok monitör.** KDE'nin XWayland'i X11 programlarına
+  her monitörün konumunu ve boyutunu ayrı ayrı yuvarlayarak bildirir. Ekran
+  ayarlarında birbirine değen monitörlerin arasında böylece bir piksel boşluk
+  kalabilir ve FreeRDP hepsiyle bağlanmayı reddeder ("Monitor configuration has
+  gaps"). Önceden yüklenen aynı kütüphane (`urdp/native/monitors.c`) bu
+  kenarları en çok birkaç piksel kaydırarak birleştirir; C derleyicisi yoksa
+  kütüphane de olmaz ve FreeRDP reddetmeyi sürdürür. Daha geniş boşluklara ve
+  üst üste binen monitörlere dokunmaz; uygulama o zaman neyi değiştirmeniz
+  gerektiğini söyler.
 
 - Windows tarafı **Pro / Enterprise / Education** olmalıdır. Home sürümünde RDP
   sunucusu yoktur.

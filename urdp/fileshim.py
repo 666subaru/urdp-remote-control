@@ -1,13 +1,18 @@
-"""Build the Windows -> Linux file copy fix that xfreerdp3 preloads.
+"""Build the fixes that xfreerdp3 preloads, as one library.
 
-winpr 3.32 cannot turn the file list Windows sends into text/uri-list, so a
-file copied on Windows pastes as nothing on Linux.  ``native/filelist.c``
-wraps ``ClipboardGetData`` and builds the list itself when winpr fails; see
-the comment at the top of that file.
+- winpr 3.32 cannot turn the file list Windows sends into text/uri-list, so a
+  file copied on Windows pastes as nothing on Linux.  ``native/filelist.c``
+  wraps ``ClipboardGetData`` and builds the list itself when winpr fails.
+- xfreerdp3 drops its list of local files whenever the X selection is announced
+  again, so a large copy to Windows fails half way.  The same file keeps it.
+- KDE's XWayland rounds each monitor's position and size on its own, so
+  neighbours can end up a few pixels apart, and FreeRDP then refuses to
+  connect with them.  ``native/monitors.c`` moves such edges together.
 
-The library is compiled on first use with the system C compiler and cached
-under a name derived from the source, so an edited source is rebuilt and a
-machine without a compiler simply runs without the fix.
+See the comment at the top of each file.  The library is compiled on first
+use with the system C compiler and cached under a name derived from the
+sources, so an edited source is rebuilt and a machine without a compiler
+simply runs without the fixes.
 """
 
 from __future__ import annotations
@@ -20,8 +25,11 @@ import subprocess
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent / "native" / "filelist.c"
-#: Built from SOURCE at packaging time (the AppImage ships one), so machines
-#: without a C compiler still get the fix.  Never present in a source checkout.
+MONITORS = SOURCE.with_name("monitors.c")
+SOURCES = (SOURCE, MONITORS)
+#: Built from SOURCES at packaging time (the AppImage ships one), so machines
+#: without a C compiler still get the fixes.  Never present in a source
+#: checkout.
 PREBUILT = SOURCE.with_name("libfilelist.so")
 
 
@@ -30,9 +38,11 @@ def cache_dir() -> Path:
     return Path(base) / "urdp"
 
 
-def library_path(source: Path = SOURCE) -> Path:
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
-    return cache_dir() / f"libfilelist-{digest}.so"
+def library_path(sources: tuple[Path, ...] = SOURCES) -> Path:
+    digest = hashlib.sha256()
+    for source in sources:
+        digest.update(source.name.encode() + b"\0" + source.read_bytes())
+    return cache_dir() / f"libfilelist-{digest.hexdigest()[:12]}.so"
 
 
 def _private(path: Path) -> bool:
@@ -53,12 +63,12 @@ def _private(path: Path) -> bool:
     return not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
 
 
-def ensure(source: Path = SOURCE) -> tuple[Path | None, str]:
+def ensure(sources: tuple[Path, ...] = SOURCES) -> tuple[Path | None, str]:
     """Return (library, note).  The library is None when it cannot be built."""
-    if source == SOURCE and PREBUILT.is_file():
+    if sources == SOURCES and PREBUILT.is_file():
         return PREBUILT, "bundled"
     try:
-        target = library_path(source)
+        target = library_path(sources)
     except OSError as exc:
         return None, f"source missing: {exc}"
     if not _private(target.parent):
@@ -69,13 +79,13 @@ def ensure(source: Path = SOURCE) -> tuple[Path | None, str]:
         return target, "cached"
     compiler = next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
     if compiler is None:
-        return None, "no C compiler"
+        return None, "no C compiler (cc, gcc or clang)"
     try:
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         partial = target.with_suffix(f".{os.getpid()}.tmp")
         result = subprocess.run(
             [compiler, "-O2", "-shared", "-fPIC", "-o", str(partial),
-             str(source), "-ldl"],
+             *(str(source) for source in sources), "-ldl"],
             capture_output=True, text=True, timeout=60)
         if result.returncode != 0:
             partial.unlink(missing_ok=True)

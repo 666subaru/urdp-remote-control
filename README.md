@@ -31,6 +31,7 @@ FreeRDP.** Without FreeRDP it can do nothing, so that is the first requirement.
 |---|---|---|
 | **FreeRDP 3** (`xfreerdp3`) | Makes the actual connection | **Yes** |
 | **PyQt6** | The interface | **Yes** |
+| A C compiler (`gcc` or `clang`) | Builds a small library of fixes for FreeRDP on first use: several monitors with fractional scaling, large files copied to Windows and, before FreeRDP 3.33, files copied on Windows | No, but these need it (the AppImage has the library built) |
 | `libsecret` (`secret-tool`) | Stores passwords in KDE Wallet / GNOME Keyring | No, but password saving needs it |
 | `krfb` (`krfb-virtualmonitor`) | Second screen (KDE Plasma Wayland only) | No |
 | `pactl`, `parec` (`libpulse` / `pipewire-pulse`) | Second screen sound | No |
@@ -85,7 +86,7 @@ chmod +x URDP-Remote-Control-x86_64.AppImage
 ./URDP-Remote-Control-x86_64.AppImage
 ```
 
-It carries Python, PyQt6 and the file-copy fix, so no compiler is needed.
+It carries Python, PyQt6 and the fixes for FreeRDP, so no compiler is needed.
 FreeRDP is **not** inside: it handles everything a remote server sends and gets
 security updates often, so it stays a system package that your distribution
 keeps patched. If it is missing, the application offers to install it (see
@@ -158,7 +159,8 @@ Every option from mstsc's five tabs has a counterpart. On top of that:
 - HiDPI scaling
 - As many redirected folders as you like
 - **Show Command** prints the generated `xfreerdp3` command line, ready to paste
-  into a script
+  into a script (URDP itself also preloads its fixes for FreeRDP, see
+  [Known limits](#known-limits))
 - **Test** resolves the address and probes port 3389 before you connect
 
 The one thing with no counterpart is mstsc's "Use a web account to sign in to
@@ -353,7 +355,7 @@ The **Test** button on the General tab runs the same probe before you connect.
   builds that list itself whenever FreeRDP returns none. It is compiled once
   with the system C compiler (`cc`) and cached in `~/.cache/urdp/`; without a
   compiler the session still runs, only without this fix. FreeRDP 3.33 fixed
-  the conversion itself, and the library then stays out of the way.
+  the conversion itself, and this part of the library then stays out of the way.
 
 - **Copying large files to Windows.** `xfreerdp3` drops its list of local files
   whenever the X selection is announced again, which a Wayland desktop does when
@@ -361,6 +363,15 @@ The **Test** button on the General tab runs the same probe before you connect.
   then fails mid-copy with "unspecified error". The same preloaded library keeps
   the list unless the server itself announces new clipboard content. Copying
   something else on Windows during a transfer still aborts it.
+
+- **Several monitors with fractional scaling.** KDE's XWayland gives X11
+  programs every monitor's position and size rounded each on its own. Monitors
+  that touch in the display settings can then end up a pixel apart, and FreeRDP
+  refuses to connect with all of them ("Monitor configuration has gaps"). The
+  same preloaded library (`urdp/native/monitors.c`) moves such edges together,
+  by a few pixels at most; without a C compiler there is no library, and
+  FreeRDP keeps refusing. Wider gaps and overlaps stay as they are, and the
+  application then says what to change.
 
 - The Windows side must be a **Pro / Enterprise / Education** edition. Home has
   no RDP server.

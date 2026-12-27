@@ -21,6 +21,13 @@ from .rdpcmd import build_command, find_client
 # Reading the name is more reliable than guessing at exit codes, which differ
 # between client backends.
 _ERRCONNECT = re.compile(r"ERRCONNECT_[A-Z_]+")
+#: What FreeRDP 3 logs, before ERRCONNECT_PRE_CONNECT_FAILED, when it refuses
+#: /multimon or +span because the monitors it is to use have gaps or overlap
+#: (urdp/native/monitors.c closes the ones a scaled XWayland makes).
+_MONITOR_LAYOUT = ("Monitor configuration has gaps",
+                   "local layout has gaps or overlapping areas")
+#: The options that put a session on several monitors.
+_SEVERAL_MONITORS = re.compile(r"[/+](?:multimon|span)\b")
 
 _MESSAGES = {
     "ERRCONNECT_LOGON_FAILURE":
@@ -82,7 +89,8 @@ class Session(QObject):
         # start; without this the user would get two error dialogs.
         self._reported = True
         self._clipfix: QProcess | None = None
-        self._file_fix_note = ""
+        self._preload_note = ""
+        self._preloaded = True
 
     # ---------------------------------------------------------------- launch
     def start(self, profile: Profile, password: str | None = None) -> str | None:
@@ -101,14 +109,13 @@ class Session(QObject):
 
         self._stderr = []
         self._reported = False
-        self._file_fix_note = ""
+        self._preload_note = ""
         layout = "" if profile.kbd_layout else kbdlayout.detect()
         self.command = build_command(profile, with_password=bool(password),
                                      client=client, local_layout=layout)
 
         process = QProcess(self)
-        if profile.clipboard:
-            self._preload_file_fix(process)
+        self._preload_fixes(process)
         process.setProgram(self.command[0])
         process.setArguments(self.command[1:])
         process.readyReadStandardError.connect(self._drain_stderr)
@@ -118,8 +125,8 @@ class Session(QObject):
         self._process = process
 
         self._open_log()
-        if self._file_fix_note:
-            self._log_write(f"[urdp-filelist] {self._file_fix_note}\n")
+        if self._preload_note:
+            self._log_write(f"[urdp-preload] {self._preload_note}\n")
         process.start()
         if not process.waitForStarted(5000):
             self._process = None
@@ -149,20 +156,28 @@ class Session(QObject):
             if not self._process.waitForFinished(3000):
                 self._process.kill()
 
-    # ------------------------------------------------------------- filelist
-    def _preload_file_fix(self, process: QProcess) -> None:
-        """Preload :mod:`urdp.fileshim`'s library so Windows files paste.
+    # -------------------------------------------------------------- preload
+    def _preload_fixes(self, process: QProcess) -> None:
+        """Preload :mod:`urdp.fileshim`'s library: Windows files paste, and
+        monitors that a scaled XWayland rounds a pixel apart touch again.
 
-        Without it, files copied on Windows paste as nothing on Linux; the
-        session itself works either way, so a failed build is only logged.
+        Without it FreeRDP refuses a session on such monitors, large files
+        copied to Windows can fail half way, and before FreeRDP 3.33 files
+        copied on Windows paste as nothing.  The session itself works either
+        way otherwise, so a failed build is only logged.
         """
         library, note = fileshim.ensure()
-        self._file_fix_note = note if library is None else f"{note}: {library}"
+        self._preload_note = note if library is None else f"{note}: {library}"
+        self._preloaded = library is not None
         if library is None:
             return
         env = QProcessEnvironment.systemEnvironment()
         env.insert("LD_PRELOAD", fileshim.preload_value(
             library, env.value("LD_PRELOAD")))
+        if any(_SEVERAL_MONITORS.match(arg) for arg in self.command):
+            picked = [arg.partition(":")[2] for arg in self.command
+                      if arg.startswith("/monitors:")]
+            env.insert("URDP_JOIN_MONITORS", picked[-1] if picked else "")
         process.setProcessEnvironment(env)
 
     # -------------------------------------------------------------- clipfix
@@ -277,6 +292,24 @@ class Session(QObject):
 
     def _diagnose(self, exit_code: int) -> tuple[bool, str]:
         text = "".join(self._stderr)
+        if ("ERRCONNECT_PRE_CONNECT_FAILED" in text
+                and any(marker in text for marker in _MONITOR_LAYOUT)):
+            message = _(
+                "FreeRDP can use several monitors only when they sit edge to "
+                "edge, with no gaps or overlaps. Arrange them that way in the "
+                "system's display settings, or tick only monitors that touch "
+                "each other under \"Monitors to use\" on the Display tab.")
+            # Built is not loaded: the cache may be on a noexec mount.
+            ignored = [line for line in text.splitlines()
+                       if "libfilelist" in line and "cannot be preloaded" in line]
+            if ignored or not self._preloaded:
+                message += " " + _(
+                    "If they already touch in the system's display settings, "
+                    "fractional scaling rounds them apart, and URDP could not "
+                    "load its correction: {reason}"
+                ).format(reason=ignored[0].strip() if ignored
+                         else self._preload_note)
+            return False, message
         names = _ERRCONNECT.findall(text)
         for name in reversed(names):
             if name in _MESSAGES:

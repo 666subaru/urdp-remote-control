@@ -12,12 +12,14 @@ out=${1:-$root/dist}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# A clean copy of the package, plus the prebuilt file-list library.
+# A clean copy of the package, plus the prebuilt library of xfreerdp3 fixes
+# (see urdp/fileshim.py).
 mkdir -p "$work/stage" "$work/recipe"
 cp -r "$root/urdp" "$work/stage/urdp"
 find "$work/stage" -name __pycache__ -prune -exec rm -rf {} +
 cc -O2 -shared -fPIC -o "$work/stage/urdp/native/libfilelist.so" \
-    "$work/stage/urdp/native/filelist.c" -ldl
+    "$work/stage/urdp/native/filelist.c" \
+    "$work/stage/urdp/native/monitors.c" -ldl
 
 cp "$here/entrypoint.sh" "$here/requirements.txt" "$here/urdp.desktop" \
     "$work/recipe/"
