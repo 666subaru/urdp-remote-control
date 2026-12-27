@@ -431,6 +431,9 @@ class SessionEndTest(unittest.TestCase):
                 unittest.mock.patch.object(
                     session_module.fileshim, "ensure",
                     return_value=(library, "no C compiler")), \
+                unittest.mock.patch.object(
+                    session_module.monitors, "bar_position",
+                    return_value="right"), \
                 unittest.mock.patch.dict(
                     os.environ, {"XDG_CACHE_HOME": folder, "DISPLAY": "",
                                  "LD_PRELOAD": ""}):
@@ -498,13 +501,14 @@ class SessionEndTest(unittest.TestCase):
         # connection, here before it opened, and exits with 145.
         ends = []
         with self.session(
-                f"trap 'echo \"{self.CANCELLED.strip()}\" >&2; exit 145' TERM\n"
+                f"echo \"$*\"; trap 'echo \"{self.CANCELLED.strip()}\" >&2; exit 145' TERM\n"
                 "echo ready\n"
                 "while :; do sleep 0.05; done\n") as session:
             session.finished.connect(lambda *end: ends.append(end))
             session._process.waitForReadyRead(5000)
             session.stop()
             self.assertIn("ERRCONNECT_CONNECT_CANCELLED", session.output)
+            self.assertIn("show:always,position:right", session.output)
         self.assertEqual(ends, [self.CLOSED])
 
     def test_every_session_gets_the_library(self):
@@ -678,6 +682,74 @@ class MonitorParseTest(unittest.TestCase):
         self.assertTrue(parsed[0]["primary"])
         self.assertIsNone(parsed[1]["primary"])
         self.assertEqual(parsed[1]["x"], "2880")
+
+    @staticmethod
+    def layout(*boxes):
+        return [monitors.Monitor(i, w, h, x, y, i == 0)
+                for i, (x, y, w, h) in enumerate(boxes)]
+
+    def test_full_screen_bar_goes_where_a_monitor_is(self):
+        # The laptop and the monitor left of it start lower than the 4K one:
+        # the middle of all three is above the laptop, where nothing is.
+        three = self.layout((2902, 347, 3264, 1836), (0, 347, 2901, 1813),
+                            (6166, 0, 3840, 2160))
+        for what, found, ids, place in (
+                ("three, the right one highest", three, [], "right"),
+                ("the two lower ones of them", three, [0, 1], ""),
+                ("the laptop and the 4K one", three, [2, 0], ""),
+                ("the left one highest", self.layout(
+                    (0, 0, 1920, 1080), (1920, 500, 3840, 2160)), [], "left"),
+                ("two of a size", self.layout(
+                    (0, 0, 1920, 1080), (1920, 0, 1920, 1080)), [], ""),
+                ("one above the other", self.layout(
+                    (300, 1080, 1920, 1080), (0, 0, 2560, 1080)), [], ""),
+                ("a tower in the middle", self.layout(
+                    (0, 500, 1920, 1080), (1920, 0, 1080, 1920),
+                    (3000, 500, 1920, 1080)), [], ""),
+                ("no answer from FreeRDP", [], [], "")):
+            with self.subTest(what):
+                self.assertEqual(monitors.visible_bar(found, ids), place)
+
+    def test_bar_is_placed_only_where_it_can_be(self):
+        two = self.layout((0, 300, 2560, 1440), (2560, 0, 1920, 1080))
+        with unittest.mock.patch.object(monitors, "list_monitors",
+                                        return_value=two) as asked, \
+                unittest.mock.patch.object(capabilities, "has_bar_position",
+                                           return_value=True) as knows:
+            self.assertEqual(monitors.bar_position(
+                Profile(host="pc", multimon=True)), "right")
+            self.assertEqual(monitors.bar_position(
+                Profile(host="pc", multimon=False, span=True)), "right")
+            # A FreeRDP that does not know the option would not even start.
+            knows.return_value = False
+            self.assertEqual(monitors.bar_position(
+                Profile(host="pc", multimon=True)), "")
+            asked.reset_mock()
+            for fields in ({"multimon": False}, {"floatbar": False}):
+                self.assertEqual(monitors.bar_position(
+                    Profile(host="pc", **fields)), "")
+            asked.assert_not_called()
+        bar = [a for a in build_command(
+            Profile(host="pc", multimon=True), client="xfreerdp3",
+            bar_position="right") if a.startswith("/floatbar:")]
+        self.assertEqual(len(bar), 1)
+        self.assertTrue(bar[0].endswith(",position:right"))
+        self.assertFalse([a for a in args(Profile(host="pc", multimon=True))
+                          if "position" in a])
+
+    def test_bar_position_is_read_from_the_help(self):
+        for text, known in (
+                ("/floatbar[: sticky:[on|off],show:[\n     always|window],"
+                 "position:[left|\n      center|right]]", True),
+                ("/floatbar[:sticky:[on|off],show:[always|window]]", False)):
+            capabilities.has_bar_position.cache_clear()
+            with unittest.mock.patch.object(
+                    capabilities, "find_client", return_value="xfreerdp3"), \
+                unittest.mock.patch.object(
+                    capabilities.subprocess, "run",
+                    return_value=unittest.mock.Mock(stdout=text, stderr="")):
+                self.assertEqual(capabilities.has_bar_position(), known)
+        capabilities.has_bar_position.cache_clear()
 
 
 class CapabilityTest(unittest.TestCase):

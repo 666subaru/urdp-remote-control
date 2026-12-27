@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
-from . import fileshim, kbdlayout
+from . import fileshim, kbdlayout, monitors
 from .i18n import _
 from .profile import Profile
 from .rdpcmd import build_command, find_client
@@ -128,7 +128,8 @@ class Session(QObject):
         self._preload_note = ""
         layout = "" if profile.kbd_layout else kbdlayout.detect()
         self.command = build_command(profile, with_password=bool(password),
-                                     client=client, local_layout=layout)
+                                     client=client, local_layout=layout,
+                                     bar_position=monitors.bar_position(profile))
 
         process = QProcess(self)
         self._preload_fixes(process)

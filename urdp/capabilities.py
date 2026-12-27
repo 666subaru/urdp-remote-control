@@ -72,6 +72,21 @@ def has_av1() -> bool:
     return flag("WITH_GFX_AV1", False)
 
 
+@functools.cache
+def has_bar_position() -> bool:
+    """Whether /floatbar takes a position; an unknown one ends FreeRDP."""
+    client = find_client()
+    if not client:
+        return False
+    try:
+        done = subprocess.run([client, "/help"], capture_output=True,
+                              text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # The help is wrapped into columns, in the middle of an option too.
+    return "position:[left|" in "".join((done.stdout + done.stderr).split())
+
+
 def summary() -> str:
     """One line for the interface, naming what this build supports."""
     build_version, flags = _buildconfig()

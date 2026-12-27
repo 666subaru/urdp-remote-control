@@ -60,7 +60,7 @@ def _audio_args(p: Profile) -> list[str]:
     return args
 
 
-def _display_args(p: Profile) -> list[str]:
+def _display_args(p: Profile, bar_position: str = "") -> list[str]:
     args: list[str] = [f"/bpp:{p.color_depth}"]
 
     if p.multimon:
@@ -98,7 +98,8 @@ def _display_args(p: Profile) -> list[str]:
         args.append("-decorations")
 
     if p.floatbar and (p.multimon or p.span or p.display_mode == "fullscreen"):
-        args.append("/floatbar:sticky:on,default:visible,show:always")
+        args.append("/floatbar:sticky:on,default:visible,show:always"
+                    + (f",position:{bar_position}" if bar_position else ""))
     return args
 
 
@@ -209,13 +210,14 @@ def _advanced_args(p: Profile) -> list[str]:
 
 def build_command(p: Profile, *, with_password: bool = True,
                   client: str | None = None,
-                  local_layout: str = "") -> list[str]:
+                  local_layout: str = "", bar_position: str = "") -> list[str]:
     """Return the full argv for *p*.
 
     ``with_password`` only decides whether ``/from-stdin`` is appended; the
     secret itself is written to the child's stdin later.  ``local_layout``
     is the keyboard layout id to use when the profile says "Automatic"
-    (see :func:`urdp.kbdlayout.detect`).
+    (see :func:`urdp.kbdlayout.detect`), and ``bar_position`` where the full
+    screen bar goes (see :func:`urdp.monitors.bar_position`).
     """
     argv = [client or find_client() or "xfreerdp3"]
 
@@ -233,7 +235,7 @@ def build_command(p: Profile, *, with_password: bool = True,
         # the user name it needs none, and /d: would keep it from reading it.
         argv.append("/d:")
 
-    argv += _display_args(p)
+    argv += _display_args(p, bar_position)
     argv += _local_resource_args(p, local_layout)
     argv += _experience_args(p)
     argv += _advanced_args(p)
