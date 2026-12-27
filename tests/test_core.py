@@ -381,8 +381,20 @@ class SessionEndTest(unittest.TestCase):
 
     OPENED = ("[INFO][com.freerdp.gdi] - [gdi_init_ex]: Local framebuffer "
               "format  PIXEL_FORMAT_BGRX32\n")
+    CANCELLED = ("[ERROR][com.freerdp.core] - [freerdp_abort_connect_context]"
+                 ": ERRCONNECT_CONNECT_CANCELLED [0x0002000B]\n")
     DROPPED = ("[ERROR][com.freerdp.core] - [transport_read_layer]: "
                "ERRCONNECT_CONNECT_TRANSPORT_FAILED [0x0002000D]\n")
+    QUIT = ("[ERROR][com.freerdp.core.transport] - [transport_check_fds]: "
+            "transport_check_fds: transport->ReceiveCallback() - "
+            "STATE_RUN_QUIT_SESSION [-2]\n")
+    CLOSED = (True, "The session was closed.")
+
+    @staticmethod
+    def server_said(name: str, code: int) -> str:
+        return ("[ERROR][com.freerdp.core] - [rdp_set_error_info]: "
+                f"{name} [0x{0x10000 + code:08X}]\n")
+
     @staticmethod
     def end(exit_code: int, *lines: str) -> tuple[bool, str]:
         from urdp.session import Session
@@ -415,6 +427,71 @@ class SessionEndTest(unittest.TestCase):
                     yield session
                 finally:
                     session.stop()
+
+    def test_leaving_the_session_is_no_error(self):
+        signed_out = self.server_said("ERRINFO_LOGOFF_BY_USER", 12)
+        disconnected = self.server_said(
+            "ERRINFO_RPC_INITIATED_DISCONNECT_BY_USER", 11)
+        for how, code, lines in (
+                ("the window's or the bar's X", 0, (self.CANCELLED,)),
+                ("the X after the network came back", 0,
+                 (self.DROPPED, self.CANCELLED)),
+                ("the X in the SDL client", 145, (self.CANCELLED,)),
+                ("Sign out on Windows", 12, (signed_out, self.QUIT)),
+                ("Sign out, in the SDL client", 11, (signed_out, self.QUIT)),
+                ("Sign out after the network came back", 12,
+                 (self.DROPPED, signed_out, self.QUIT)),
+                ("Disconnect on Windows", 11, (disconnected, self.QUIT))):
+            with self.subTest(how):
+                self.assertEqual(self.end(code, self.OPENED, *lines),
+                                 self.CLOSED)
+        # Code 0 says it alone: a server may end the session without a word,
+        # and the log may be turned down to errors.
+        self.assertEqual(self.end(0), self.CLOSED)
+        self.assertEqual(self.end(0, self.DROPPED, self.CANCELLED),
+                         self.CLOSED)
+
+    def test_other_ends_stay_errors(self):
+        for what, code, lines, said in (
+                ("the network went", 147, (self.OPENED, self.DROPPED),
+                 "Could not reach the computer"),
+                ("the certificate changed", 143,
+                 ("[ERROR][com.freerdp.crypto] - [freerdp_tls_handshake]: "
+                  "certificate not trusted, aborting.\n",
+                  "[ERROR][com.freerdp.core] - [transport_default_connect_tls]"
+                  ": ERRCONNECT_TLS_CONNECT_FAILED [0x00020008]\n"),
+                 "Check the server certificate"),
+                ("given up before it opened", 145, (self.CANCELLED,),
+                 "ERRCONNECT_CONNECT_CANCELLED"),
+                ("somebody else connected", 5,
+                 (self.OPENED, self.server_said(
+                     "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION", 5)),
+                 "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION"),
+                ("Windows did not start the RemoteApp", 0,
+                 (self.OPENED, "[ERROR][com.freerdp.client.x11] - RAIL exec "
+                  "error: execResult=RAIL_EXEC_E_NOT_IN_ALLOWLIST\n",
+                  self.CANCELLED), "RAIL_EXEC_E_NOT_IN_ALLOWLIST"),
+                # Qt gives a crash's signal as the exit code: SIGSEGV is 11,
+                # which is also the code for Disconnect on Windows.
+                ("FreeRDP crashed", 11, (self.OPENED,), "code 11")):
+            with self.subTest(what):
+                ok, message = self.end(code, *lines)
+                self.assertFalse(ok)
+                self.assertIn(said, message)
+
+    def test_a_session_urdp_itself_stops_is_no_error(self):
+        # Closing the main window stops the session: FreeRDP logs a cancelled
+        # connection, here before it opened, and exits with 145.
+        ends = []
+        with self.session(
+                f"trap 'echo \"{self.CANCELLED.strip()}\" >&2; exit 145' TERM\n"
+                "echo ready\n"
+                "while :; do sleep 0.05; done\n") as session:
+            session.finished.connect(lambda *end: ends.append(end))
+            session._process.waitForReadyRead(5000)
+            session.stop()
+            self.assertIn("ERRCONNECT_CONNECT_CANCELLED", session.output)
+        self.assertEqual(ends, [self.CLOSED])
 
     def test_every_session_gets_the_library(self):
         # With the clipboard off it still has the monitors to correct, and

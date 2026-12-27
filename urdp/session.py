@@ -18,9 +18,23 @@ from .rdpcmd import build_command, find_client
 
 # FreeRDP names its connection failures in the log, e.g.
 #   [ERROR][com.freerdp.core] - ... ERRCONNECT_LOGON_FAILURE [0x00020014]
+# and the reasons the server gives for ending a session, as ERRINFO_...
 # Reading the name is more reliable than guessing at exit codes, which differ
-# between client backends.
+# between client backends: after a sign-out xfreerdp3 exits with 12, but
+# sdl-freerdp3 with 11.
 _ERRCONNECT = re.compile(r"ERRCONNECT_[A-Z_]+")
+_ERROR_NAME = re.compile(r"ERR(?:CONNECT|INFO)_[A-Z_]+")
+#: The server's reasons that are the user's own doing: Sign out and Disconnect
+#: in the Windows start menu.
+_USER_LEFT = ("ERRINFO_LOGOFF_BY_USER",
+              "ERRINFO_RPC_INITIATED_DISCONNECT_BY_USER")
+#: Closing the client's window, its full screen bar's X and Ctrl+Alt+D are
+#: logged as a cancelled connection.  So is a connection given up before it was
+#: made; only a session that opened has the other line.  FreeRDP cancels the
+#: session itself, too, when Windows refuses to start the program of a RemoteApp.
+_CANCELLED = "ERRCONNECT_CONNECT_CANCELLED"
+_OPENED = "Local framebuffer format"
+_REFUSED_APP = "RAIL exec error"
 #: What FreeRDP 3 logs, before ERRCONNECT_PRE_CONNECT_FAILED, when it refuses
 #: /multimon or +span because the monitors it is to use have gaps or overlap
 #: (urdp/native/monitors.c closes the ones a scaled XWayland makes).
@@ -88,6 +102,7 @@ class Session(QObject):
         # QProcess can report both errorOccurred and finished for one failed
         # start; without this the user would get two error dialogs.
         self._reported = True
+        self._stopping = False
         self._clipfix: QProcess | None = None
         self._preload_note = ""
         self._preloaded = True
@@ -109,6 +124,7 @@ class Session(QObject):
 
         self._stderr = []
         self._reported = False
+        self._stopping = False
         self._preload_note = ""
         layout = "" if profile.kbd_layout else kbdlayout.detect()
         self.command = build_command(profile, with_password=bool(password),
@@ -152,6 +168,7 @@ class Session(QObject):
     def stop(self) -> None:
         self._stop_clipfix()
         if self.is_running() and self._process is not None:
+            self._stopping = True
             self._process.terminate()
             if not self._process.waitForFinished(3000):
                 self._process.kill()
@@ -290,8 +307,23 @@ class Session(QObject):
             self._log_write(chunk)
             self.log.emit(chunk)
 
+    def _ended_by_user(self, exit_code: int, text: str) -> bool:
+        """Whether the user closed or left the session, which is no error."""
+        if exit_code == 0 or self._stopping:
+            return True
+        names = _ERROR_NAME.findall(text)
+        if not names:
+            return False
+        return (names[-1] in _USER_LEFT
+                or (names[-1] == _CANCELLED and _OPENED in text))
+
     def _diagnose(self, exit_code: int) -> tuple[bool, str]:
         text = "".join(self._stderr)
+        refused = [line for line in text.splitlines() if _REFUSED_APP in line]
+        if refused and not self._stopping:
+            return False, refused[-1].strip()
+        if self._ended_by_user(exit_code, text):
+            return True, _("The session was closed.")
         if ("ERRCONNECT_PRE_CONNECT_FAILED" in text
                 and any(marker in text for marker in _MONITOR_LAYOUT)):
             message = _(
@@ -316,8 +348,6 @@ class Session(QObject):
                 return False, _(_MESSAGES[name])
         if names:
             return False, _("Connection error: {code}").format(code=names[-1])
-        if exit_code == 0:
-            return True, _("The session was closed.")
         tail = [line for line in text.splitlines() if "[ERROR]" in line]
         if tail:
             return False, tail[-1].strip()
