@@ -226,6 +226,12 @@ def build_command(p: Profile, *, with_password: bool = True,
         argv.append(f"/u:{p.username}")
     if p.domain:
         argv.append(f"/d:{p.domain}")
+    elif with_password and p.username and "\\" not in p.username:
+        # /from-stdin makes FreeRDP ask for every credential it was not given,
+        # and for the domain before the password: without an empty one here it
+        # takes the password for the domain and gives up.  With a domain in
+        # the user name it needs none, and /d: would keep it from reading it.
+        argv.append("/d:")
 
     argv += _display_args(p)
     argv += _local_resource_args(p, local_layout)

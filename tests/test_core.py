@@ -37,6 +37,20 @@ class CommandTest(unittest.TestCase):
         self.assertIn("/multimon:force", got)
         self.assertNotIn("/multimon", got)
 
+    def test_password_is_not_taken_for_a_missing_domain(self):
+        def domain(with_password=True, **fields):
+            command = build_command(Profile(host="pc", **fields),
+                                    with_password=with_password,
+                                    client="xfreerdp3")
+            return [a for a in command if a.startswith("/d:")]
+
+        # /from-stdin asks for what is missing: the domain, then the password.
+        self.assertEqual(domain(username="me"), ["/d:"])
+        self.assertEqual(domain(username="me@example.org"), ["/d:"])
+        self.assertEqual(domain(username="me", domain="PC"), ["/d:PC"])
+        self.assertEqual(domain(username="PC\\me"), [])
+        self.assertEqual(domain(username="me", with_password=False), [])
+
     def test_span_is_separate_from_multimon(self):
         got = args(Profile(host="pc", multimon=False, span=True))
         self.assertIn("+span", got)
